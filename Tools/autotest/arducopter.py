@@ -10581,6 +10581,136 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         finally:
             self.context_pop()
 
+    def TestLoiterHeadingHold(self):
+        '''Loiter-only heading hold: RC yaw neutral + paired roll/pitch lean
+        excitation must not drift DesYaw/heading; active yaw/release must work'''
+        self.context_push()
+        try:
+            self.set_parameters({
+                'LOG_DISARMED': 1,
+            })
+            self.takeoff(10, mode='LOITER')
+            self.set_rc(4, 1500)
+            self.delay_sim_time(3, reason="settle in loiter")
+
+            # nonzero initial heading so the held-frame sign is exercised
+            h_pre = self.get_heading()
+            self.set_rc(4, 1600)
+            self.wait_heading((h_pre + 60) % 360, accuracy=8, timeout=30)
+            self.set_rc(4, 1500)
+            self.delay_sim_time(2, reason="settle after heading preset")
+
+            # paired roll/pitch lean excitation: 0/90/180/270 axis steps,
+            # 4 full cycles with yaw stick neutral throughout.
+            # Window starts BEFORE cycling so all RC segments are covered.
+            tstart = self.get_sim_time()
+            axis_steps = [(1600, 1500), (1500, 1600), (1400, 1500), (1500, 1400)]
+            ncycles = 4
+            for _ in range(ncycles):
+                for (c1, c2) in axis_steps:
+                    self.set_rc(1, c1)
+                    self.set_rc(2, c2)
+                    self.delay_sim_time(2, reason="axis lean excitation")
+            tend = self.get_sim_time()
+            self.set_rc(1, 1500)
+            self.set_rc(2, 1500)
+            self.delay_sim_time(2, reason="settle after excitation")
+
+            mlog = self.dfreader_for_current_onboard_log()
+            desyaw = []
+            headings = []
+            roll = []
+            pitch = []
+            roll_pos = []
+            roll_neg = []
+            pitch_pos = []
+            pitch_neg = []
+            while True:
+                m = mlog.recv_match(
+                    type='ANG', blocking=False,
+                    condition="ANG.TimeUS>%u and ANG.TimeUS<%u" % (
+                        tstart * 1.0e6, tend * 1.0e6))
+                if m is None:
+                    break
+                desyaw.append(float(m.DesYaw))
+                headings.append(float(m.Yaw))
+                roll.append(abs(float(m.DesRoll)))
+                pitch.append(abs(float(m.DesPitch)))
+                if float(m.DesRoll) > 0:
+                    roll_pos.append(float(m.DesRoll))
+                else:
+                    roll_neg.append(float(m.DesRoll))
+                if float(m.DesPitch) > 0:
+                    pitch_pos.append(float(m.DesPitch))
+                else:
+                    pitch_neg.append(float(m.DesPitch))
+            # ANG logs at ~10Hz: require >= 80% of expected samples
+            dur_s = tend - tstart
+            expected = dur_s * 10.0 * 0.8
+            if len(desyaw) < expected:
+                raise NotAchievedException(
+                    "Too few ANG samples in excitation window: %d < %.0f"
+                    % (len(desyaw), expected))
+
+            def _span_deg(vals):
+                # first/last timestamps: unwrap then range, no 0-360 wrap drift
+                unw = [vals[0]]
+                for v in vals[1:]:
+                    d = v - unw[-1]
+                    d = (d + 180.0) % 360.0 - 180.0
+                    unw.append(unw[-1] + d)
+                return max(unw) - min(unw)
+
+            des_span = _span_deg(desyaw)
+            hdg_span = _span_deg(headings)
+            lean = max(max(roll), max(pitch))
+            self.progress("Lean max abs DesRoll/DesPitch: %.2f deg" % lean)
+            self.progress("DesYaw span: %.2f deg, heading span: %.2f deg"
+                          % (des_span, hdg_span))
+            if lean < 2.0:
+                raise NotAchievedException(
+                    "Insufficient lean excitation: %.2f deg" % lean)
+            # each axis excited separately in both directions
+            for name, pos, neg in (("roll+", roll_pos, None),
+                                   ("pitch+", pitch_pos, None)):
+                if not pos or max(pos) < 2.0:
+                    raise NotAchievedException(
+                        "Insufficient %s excitation: %s" % (name, pos[:5] if pos else pos))
+            for name, neg in (("roll-", roll_neg), ("pitch-", pitch_neg)):
+                if not neg or min(neg) > -2.0:
+                    raise NotAchievedException(
+                        "Insufficient %s excitation: %s" % (name, neg[:5] if neg else neg))
+            if des_span > 0.5:
+                raise NotAchievedException(
+                    "DesYaw drifted %.2f deg under neutral yaw" % des_span)
+            if hdg_span > 5.0:
+                raise NotAchievedException(
+                    "Heading drifted %.2f deg under neutral yaw" % hdg_span)
+
+            # active yaw then release: heading must follow then hold.
+            # Measure release drift AFTER settling (2s) to skip the
+            # immediate transient from the rate->hold handoff.
+            h0 = self.get_heading()
+            self.set_rc(4, 1600)
+            self.wait_heading((h0 + 30) % 360, accuracy=8, timeout=30)
+            self.set_rc(4, 1500)
+            self.delay_sim_time(2, reason="settle after yaw release")
+            h1 = self.get_heading()
+            self.delay_sim_time(5, reason="hold after settle")
+            h2 = self.get_heading()
+            import math as _math2
+            drift = abs((_math2.degrees(_math2.atan2(
+                _math2.sin(_math2.radians(h2 - h1)),
+                _math2.cos(_math2.radians(h2 - h1))))))
+            self.progress("Yaw release hold drift: %.2f deg" % drift)
+            if drift > 5.0:
+                raise NotAchievedException(
+                    "Heading did not hold after yaw release: %.2f deg" % drift)
+            self.do_RTL()
+            self.progress("PASS: LOITER HEADING HOLD")
+        finally:
+            self.context_pop()
+
     def PosHoldTakeOff(self):
         """ensure vehicle stays put until it is ready to fly"""
         self.context_push()
@@ -15976,6 +16106,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         '''return list of all tests'''
         ret = super(AutoTestCopter, self).tests()  # about 5 mins and ~20 initial tests from autotest/vehicle_test_suite.py
         ret.extend([
+             self.TestLoiterHeadingHold,
              self.NavDelayTakeoffAbsTime,
              self.NavDelayAbsTime,
              self.NavDelay,
