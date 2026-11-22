@@ -1396,6 +1396,17 @@ protected:
 
 private:
 
+#if MODE_LOITER_ENABLED
+    // Explicit NED yaw reference for Loiter heading hold (candidate 1).
+    // Holds the last pilot-commanded heading while pilot yaw rate is ~zero.
+    // Counters mirror Copter::check_ekf_reset; the hold is re-seeded when the
+    // EKF yaw estimate or primary attitude source changes underneath it.
+    float _loiter_held_yaw_rad = 0.0f;
+    bool _loiter_held_yaw_valid = false;
+    uint16_t _loiter_held_yaw_reset_count = 0;
+    uint16_t _loiter_held_att_reset_count = 0;
+#endif
+
 #if AC_PRECLAND_ENABLED
     bool _precision_loiter_enabled;
     bool _precision_loiter_active; // true if user has switched on prec loiter
