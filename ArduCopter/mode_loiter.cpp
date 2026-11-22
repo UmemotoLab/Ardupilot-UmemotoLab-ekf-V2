@@ -27,6 +27,9 @@ bool ModeLoiter::init(bool ignore_checks)
     pos_control->D_set_max_speed_accel_m(get_pilot_speed_dn_ms(), get_pilot_speed_up_ms(), get_pilot_accel_D_mss());
     pos_control->D_set_correction_speed_accel_m(get_pilot_speed_dn_ms(), get_pilot_speed_up_ms(), get_pilot_accel_D_mss());
 
+    // invalidate explicit NED yaw hold; re-seeded from base target on first Flying tick
+    _loiter_held_yaw_valid = false;
+
 #if AC_PRECLAND_ENABLED
     _precision_loiter_active = false;
 #endif
@@ -111,10 +114,12 @@ void ModeLoiter::run()
         attitude_control->reset_yaw_target_and_rate();
         pos_control->D_relax_controller(0.0f);   // forces throttle output to decay to zero
         loiter_nav->init_target();
+        _loiter_held_yaw_valid = false;
         break;
 
     case AltHoldModeState::Landed_Ground_Idle:
         attitude_control->reset_yaw_target_and_rate();
+        _loiter_held_yaw_valid = false;
         FALLTHROUGH;
 
     case AltHoldModeState::Landed_Pre_Takeoff:
@@ -175,7 +180,63 @@ void ModeLoiter::run()
     }
 
     // call attitude controller
-    attitude_control->input_thrust_vector_rate_heading_rads(loiter_nav->get_thrust_vector(), target_yaw_rate_rads, false);
+    // Candidate 1 (Loiter-only): hold explicit NED yaw while pilot yaw rate is
+    // ~zero using the same NED thrust direction. Pilot shaping/limits and
+    // the Flying-state reset behaviour are unchanged.
+    // True RC deadzone: get_pilot_desired_yaw_rate_rads() is exactly
+    // radians(rate) * input_expo(norm_input_dz(), expo). norm_input_dz() is
+    // exactly zero inside RC4_TRIM +/- RC_DZ (RC_Channel.cpp), and
+    // input_expo(0, expo) is 0 for any expo, so the product is exactly zero
+    // on stick release. is_zero() only absorbs float noise; no speculative
+    // secondary threshold. With zero held, nothing integrates: the heading
+    // reference below is a held angle, not a rate integral, so release decay
+    // is by construction (no lingering rate).
+    const Vector3f thrust_vector_ned = loiter_nav->get_thrust_vector();
+    if (loiter_state == AltHoldModeState::Flying
+        && is_zero(target_yaw_rate_rads)) {
+        // EKF yaw / primary-attitude resync lands via the same
+        // inertial_frame_reset() path as the base target (ekf_check.cpp);
+        // invalidate the hold so it re-seeds from the corrected base target.
+        const uint16_t yaw_reset_count = ahrs.get_yaw_reset_count();
+        const uint16_t att_reset_count = ahrs.get_last_attitude_reset_count();
+        if (!_loiter_held_yaw_valid
+            || yaw_reset_count != _loiter_held_yaw_reset_count
+            || att_reset_count != _loiter_held_att_reset_count) {
+            _loiter_held_yaw_rad = wrap_PI(attitude_control->get_att_target_euler_rad().z);
+            _loiter_held_yaw_valid = true;
+            _loiter_held_yaw_reset_count = yaw_reset_count;
+            _loiter_held_att_reset_count = att_reset_count;
+        }
+        // Exact Euler yaw with the same NED thrust direction: rotate the
+        // desired NED thrust into the held-heading frame BEFORE extracting
+        // roll/pitch. Do NOT use the shortest-tilt x yaw helper here
+        // (verified 2.94deg mismatch for exact Euler yaw).
+        // get_thrust_vector() already returns accel target with z = -GRAVITY
+        // (hover ~= (0,0,-G)), so use components directly, no gravity adjust.
+        // Held-frame components (Rz(-held_yaw) * t):
+        //   fwd   = cos(h)*tx + sin(h)*ty  (pitch plane)
+        //   right = -sin(h)*tx + cos(h)*ty (roll plane)
+        // with tilt-only Euler (r,p,0) mapping body -Z to
+        //   t = (-sin(p)*cos(r), sin(r), -cos(p)*cos(r)) * |t|.
+        const float thrust_x = thrust_vector_ned.x;
+        const float thrust_y = thrust_vector_ned.y;
+        const float thrust_z = thrust_vector_ned.z;
+        const float thrust_norm = sqrtf(thrust_x * thrust_x + thrust_y * thrust_y + thrust_z * thrust_z);
+        const float cos_h = cosf(_loiter_held_yaw_rad);
+        const float sin_h = sinf(_loiter_held_yaw_rad);
+        const float thrust_fwd = cos_h * thrust_x + sin_h * thrust_y;
+        const float thrust_right = -sin_h * thrust_x + cos_h * thrust_y;
+        float roll_rad = 0.0f;
+        float pitch_rad = 0.0f;
+        if (thrust_norm > 1.0e-6f && fabsf(thrust_z) > 1.0e-6f) {
+            roll_rad = asinf(constrain_float(thrust_right / thrust_norm, -1.0f, 1.0f));
+            pitch_rad = atan2f(-thrust_fwd, -thrust_z);
+        }
+        attitude_control->input_euler_angle_roll_pitch_yaw_rad(roll_rad, pitch_rad, _loiter_held_yaw_rad, false);
+    } else {
+        _loiter_held_yaw_valid = false;
+        attitude_control->input_thrust_vector_rate_heading_rads(thrust_vector_ned, target_yaw_rate_rads, false);
+    }
     // run the vertical position controller and set output throttle
     pos_control->D_update_controller();
 }
