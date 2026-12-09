@@ -209,6 +209,9 @@ private:
     Quaternion calculate_correction_from_force(const Vector3f& force) const;
     Vector3f calculate_correction_euler_from_force(const Vector3f& force) const;
 
+    // M3 passive payload-mass log (logger-only, no control feedback)
+    void Write_Payload_Mass_Log();
+
     // 揺れ制御のゲイン
     // ローパスフィルタのカットオフ周波数 [Hz]（パラメータ化）
 

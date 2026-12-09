@@ -1,5 +1,9 @@
 #define AP_OBSERVER_REPLAY_TEST 1
 #include "AP_Observer.h"
+#include <SRV_Channel/SRV_Channel.h>
+#include <AP_BattMonitor/AP_BattMonitor.h>
+
+extern const AP_HAL::HAL& hal;
 
 // パラメータテーブル定義
 const AP_Param::GroupInfo AP_Observer::var_info[] = {
@@ -677,6 +681,82 @@ void AP_Observer::Write_Observer_Log()
                       ekf_axis_k2[axis],
                       ekf_axis_dbg_valid[axis]);
     }
+
+    // Passive M3 suspended-payload log at the existing nominal 100 Hz rate.
+    // Logger-only: no state or control feedback.
+    Write_Payload_Mass_Log();
+#endif
+}
+
+// M3 passive per-update raw payload-mass log (logger-only, no control feedback).
+// Inputs mirror RCOU/BAT semantics: final PWM-equivalent outputs via
+// hal.rcout->read on the unique physical channels for Motor1..Motor4 (resolved
+// via SRV_Channels masks, never SRV_Channels::get_output_pwm(Function)), and
+// raw AP_BattMonitor instance 0 voltage.
+// Per-sample passive estimate (offline spec, kg):
+//   m = 0.37976916525795956 * (((mean(M1..M4) - 1000) / 1000) * V) - 3.102909296984804
+// The Mass field itself uses neutral log metadata (no kg unit in the logger);
+// kg is the offline-spec unit documented here, not a logger unit extension.
+// Missing/ambiguous inputs or nonpositive/nonfinite V retain the row with NaN
+// Mass and log the available inputs. Signed extrapolation is preserved
+// (including low outputs); no filtering, window, gating, or state/control
+// feedback.
+void AP_Observer::Write_Payload_Mass_Log()
+{
+#if HAL_LOGGING_ENABLED
+    AP_Logger *logger = AP_Logger::get_singleton();
+    if (logger == nullptr) {
+        return;
+    }
+
+    uint16_t pwm[4] = {};
+    bool motors_ok = true;
+    if (hal.rcout == nullptr) {
+        motors_ok = false;
+    } else {
+        uint32_t seen_mask = 0;
+        for (uint8_t i = 0; i < 4; i++) {
+            const auto func = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
+            const uint32_t mask = SRV_Channels::get_output_channel_mask(func);
+            if (mask == 0 || (mask & (mask - 1U)) != 0U || (seen_mask & mask) != 0U) {
+                motors_ok = false;
+                continue;
+            }
+            uint8_t chan = 0;
+            if (!SRV_Channels::find_channel(func, chan) || ((1U << chan) != mask)) {
+                motors_ok = false;
+                continue;
+            }
+            seen_mask |= mask;
+            pwm[i] = hal.rcout->read(chan);
+        }
+    }
+
+    float volt = AP_Logger::quiet_nanf();
+    bool volt_ok = false;
+#if AP_BATTERY_ENABLED
+    {
+        AP_BattMonitor &battery = AP::battery();
+        const float v = battery.voltage(0);
+        volt = v;
+        volt_ok = battery.healthy(0) && isfinite(v) && (v > 0.0f);
+    }
+#endif
+
+    double mass = AP_Logger::quiet_nan();
+    if (motors_ok && volt_ok) {
+        const double mean = (static_cast<double>(pwm[0]) + static_cast<double>(pwm[1]) +
+                             static_cast<double>(pwm[2]) + static_cast<double>(pwm[3])) * 0.25;
+        const double r = (mean - 1000.0) / 1000.0;
+        mass = 0.37976916525795956 * (r * static_cast<double>(volt)) - 3.102909296984804;
+    }
+
+    logger->Write("OBM3", "TimeUS,M1,M2,M3,M4,Volt,Mass",
+                  "sYYYYv?", "F----00",
+                  "QHHHHfd",
+                  AP_HAL::micros64(),
+                  pwm[0], pwm[1], pwm[2], pwm[3],
+                  volt, mass);
 #endif
 }
 
