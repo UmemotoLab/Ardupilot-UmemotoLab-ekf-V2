@@ -163,6 +163,11 @@ public:
     float voltage(uint8_t instance) const;
     float voltage() const { return voltage(AP_BATT_PRIMARY_INSTANCE); }
 
+    /// return the most recent time this monitor was healthy, in milliseconds
+    uint32_t get_last_healthy_ms(uint8_t instance) const {
+        return instance < _num_instances ? state[instance].last_healthy_ms : 0;
+    }
+
     // voltage for a GCS, may be resistance compensated
     float gcs_voltage(uint8_t instance) const;
     float gcs_voltage(void) const { return gcs_voltage(AP_BATT_PRIMARY_INSTANCE); }
