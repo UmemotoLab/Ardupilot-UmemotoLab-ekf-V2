@@ -954,7 +954,7 @@ bool Copter::get_rate_ef_targets(Vector3f& rate_ef_targets_rads) const
   constructor for main Copter class
  */
 void Copter::observer_update() {
-    observer.update();
+    observer.update(motors->armed(), ap.land_complete);
 
     // Observer が新しい補正を計算したタイミングでのみ取り込む
     uint32_t obs_ms = observer.get_last_update_ms();
