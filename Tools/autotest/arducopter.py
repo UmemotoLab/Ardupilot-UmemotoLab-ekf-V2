@@ -10412,6 +10412,175 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         finally:
             self.context_pop()
 
+    def TestObserverPayloadMassHover(self):
+        '''Test automatic M3 payload-mass acquisition, hold and resume'''
+        self.context_push()
+        try:
+            import numpy
+
+            self.set_parameters({
+                'LOG_DISARMED': 1,
+                'OBS_CORR_GAIN': 0,
+                'SIM_BATT_CAP_AH': 0,
+                'SIM_BATT_RES_OHM': 0,
+                'SIM_BATT_VOLTAGE': 12.5,
+                'BATT_LOW_VOLT': 0,
+                'BATT_CRT_VOLT': 0,
+                'BATT_FS_LOW_ACT': 0,
+                'BATT_FS_CRT_ACT': 0,
+            })
+            self.disarm_vehicle()
+            self.reboot_sitl()
+
+            self.takeoff(10, mode='ALT_HOLD')
+            self.delay_sim_time(30, reason="first 2s qualification, 10s window and rolling updates")
+
+            self.change_mode('LOITER')
+            self.set_rc(2, 1650)
+            self.delay_sim_time(1, reason="leave the stable-speed envelope")
+            self.set_rc(2, 1500)
+            self.delay_sim_time(25, reason="settle after motion then collect a fresh 10s window")
+
+            self.do_RTL()
+            self.wait_disarmed()
+
+            mlog = self.dfreader_for_current_onboard_log()
+            obm3 = []
+            obma = []
+            while True:
+                message = mlog.recv_match(type=['OBM3', 'OBMA'], blocking=False)
+                if message is None:
+                    break
+                if message.get_type() == 'OBM3':
+                    obm3.append(message)
+                else:
+                    obma.append(message)
+
+            if not obm3:
+                raise NotAchievedException("No OBM3 messages found")
+            if not obma:
+                raise NotAchievedException("No OBMA messages found")
+
+            obm3_fields = {'TimeUS', 'M1', 'M2', 'M3', 'M4', 'Volt', 'Mass'}
+            obm3_actual_fields = set(obm3[0].get_fieldnames())
+            if obm3_actual_fields != obm3_fields:
+                raise NotAchievedException(
+                    f"OBM3 fields changed: expected={sorted(obm3_fields)} actual={sorted(obm3_actual_fields)}")
+
+            obma_fields = {
+                'TimeUS', 'Mass', 'State', 'Stop', 'MeanZ', 'StdDev',
+                'N', 'WinMS', 'AgeMS', 'LastUS'
+            }
+            obma_actual_fields = set(obma[0].get_fieldnames())
+            if obma_actual_fields != obma_fields:
+                raise NotAchievedException(
+                    f"OBMA fields changed: expected={sorted(obma_fields)} actual={sorted(obma_actual_fields)}")
+
+            first = obma[0]
+            if first.State != 0 or abs(first.Mass) > 1.0e-6 or first.LastUS != 0:
+                raise NotAchievedException(
+                    f"Initial output is not cleared: state={first.State} mass={first.Mass} last={first.LastUS}")
+
+            collecting_indices = [i for i, row in enumerate(obma) if row.State == 1]
+            valid_indices = [i for i, row in enumerate(obma) if row.State == 2]
+            hold_indices = [i for i, row in enumerate(obma) if row.State == 3]
+            if not collecting_indices:
+                raise NotAchievedException("No COLLECTING state was logged")
+            if not valid_indices:
+                raise NotAchievedException("No VALID state was logged")
+            if not hold_indices:
+                raise NotAchievedException("Motion did not produce a HOLD state")
+
+            first_valid = valid_indices[0]
+            first_collecting = first_valid - 1
+            while first_collecting >= 0 and obma[first_collecting].State == 1:
+                first_collecting -= 1
+            first_collecting += 1
+            if first_collecting > first_valid:
+                raise NotAchievedException("No COLLECTING interval precedes the first VALID state")
+            first_window_s = (obma[first_valid].TimeUS - obma[first_collecting].TimeUS) * 1.0e-6
+            if not (9.5 <= first_window_s <= 10.5):
+                raise NotAchievedException(f"First 10s window duration was {first_window_s:.3f}s")
+
+            model_a = 0.37976916525795956
+            model_b = -3.102909296984804
+            expected_at_9v = model_a * 9.0 + model_b
+            if abs(expected_at_9v - 0.3150) > 0.0001:
+                raise NotAchievedException(f"Calibration fixed-point mismatch: {expected_at_9v:.6f}kg")
+            initial_valid = obma[first_valid]
+            expected_mass = model_a * initial_valid.MeanZ + model_b
+            if abs(initial_valid.Mass - expected_mass) > 2.0e-5:
+                raise NotAchievedException(
+                    f"Mass/MeanZ calibration mismatch: mass={initial_valid.Mass} expected={expected_mass}")
+
+            first_hold = hold_indices[0]
+            valid_before_hold = [row for row in obma[:first_hold] if row.State == 2]
+            last_valid_before_hold = valid_before_hold[-1]
+            commit_times = [valid_before_hold[0].TimeUS]
+            last_confirm_time = valid_before_hold[0].LastUS
+            for row in valid_before_hold[1:]:
+                if row.LastUS != last_confirm_time:
+                    commit_times.append(row.TimeUS)
+                    last_confirm_time = row.LastUS
+                    expected_mass = model_a * row.MeanZ + model_b
+                    if abs(row.Mass - expected_mass) > 2.0e-5:
+                        raise NotAchievedException(
+                            f"Rolling Mass/MeanZ calibration mismatch: mass={row.Mass} expected={expected_mass}")
+            if len(commit_times) < 3:
+                raise NotAchievedException(f"Too few 1s rolling commits before hold: {len(commit_times)}")
+            commit_deltas = numpy.diff(commit_times) * 1.0e-6
+            if numpy.min(commit_deltas) < 0.8 or numpy.max(commit_deltas) > 1.2:
+                raise NotAchievedException(f"Rolling commit cadence was {commit_deltas}")
+
+            held_mass = last_valid_before_hold.Mass
+            resumed_indices = [i for i in valid_indices if i > first_hold]
+            if not resumed_indices:
+                raise NotAchievedException("No fresh VALID state after HOLD")
+            hold_rows = [row for row in obma[first_hold:resumed_indices[0]] if row.State == 3]
+            if any(abs(row.Mass - held_mass) > 2.0e-6 for row in hold_rows):
+                raise NotAchievedException("HOLD changed the last confirmed value before resume")
+            resumed = obma[resumed_indices[0]]
+            if resumed.N != 100 or resumed.Stop != 0:
+                raise NotAchievedException(
+                    f"Fresh resume was not a complete clean window: N={resumed.N} Stop={resumed.Stop}")
+            candidate_rows = [row for row in obma[first_hold:resumed_indices[0]] if row.N > 0]
+            if not candidate_rows or candidate_rows[0].N > 20:
+                raise NotAchievedException("Resume candidate was not rebuilt from fresh samples")
+
+            final = obma[-1]
+            if final.State != 0 or abs(final.Mass) > 1.0e-6 or final.LastUS != 0:
+                raise NotAchievedException(
+                    f"Disarm did not clear output: state={final.State} mass={final.Mass} last={final.LastUS}")
+
+            def cadence_us(rows, first_time, last_time):
+                times = numpy.asarray([row.TimeUS for row in rows
+                                       if first_time <= row.TimeUS <= last_time], dtype=numpy.float64)
+                if times.size < 3:
+                    raise NotAchievedException("Insufficient samples for cadence check")
+                return numpy.diff(times), times
+
+            flight_start = obma[first_collecting].TimeUS
+            flight_end = resumed.TimeUS
+            obm3_deltas, _ = cadence_us(obm3, flight_start, flight_end)
+            if not (0.008 <= numpy.median(obm3_deltas * 1.0e-6) <= 0.012):
+                raise NotAchievedException(f"OBM3 median cadence is not 100Hz: {numpy.median(obm3_deltas)}us")
+            if numpy.percentile(obm3_deltas, 95) > 25000:
+                raise NotAchievedException(
+                    f"OBM3 95th-percentile cadence exceeded 25ms: {numpy.percentile(obm3_deltas, 95)}us")
+
+            obma_deltas, _ = cadence_us(obma, flight_start, flight_end)
+            if not (0.09 <= numpy.median(obma_deltas * 1.0e-6) <= 0.11):
+                raise NotAchievedException(f"OBMA median cadence is not 10Hz: {numpy.median(obma_deltas)}us")
+            if numpy.percentile(obma_deltas, 95) > 150000:
+                raise NotAchievedException(
+                    f"OBMA 95th-percentile cadence exceeded 150ms: {numpy.percentile(obma_deltas, 95)}us")
+
+            self.progress(
+                "PASS: payload mass first window %.2fs, %u rolling commits, hold=%s, resume=%s" %
+                (first_window_s, len(commit_times) - 1, first_hold, resumed_indices[0]))
+        finally:
+            self.context_pop()
+
     def TestObserverEKFOperation(self):
         '''Test AP_Observer EKF operates correctly during flight'''
         self.context_push()
@@ -20184,6 +20353,7 @@ class AutoTestCopterTestsObserver(AutoTestCopter):
         return [
             self.TestObserverParameters,
             self.TestObserverLogging,
+            self.TestObserverPayloadMassHover,
             self.TestObserverEKFOperation,
             self.TestObserverAuxSwitches,
         ]
