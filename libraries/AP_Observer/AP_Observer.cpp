@@ -2,6 +2,7 @@
 #include "AP_Observer.h"
 #include <SRV_Channel/SRV_Channel.h>
 #include <AP_BattMonitor/AP_BattMonitor.h>
+#include <AP_AHRS/AP_AHRS.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -462,7 +463,7 @@ void AP_Observer::ekf_update_axis(uint8_t axis, float measurement, float dt)
     ekf_axis_omega_updated[axis] = 1U;
 }
 
-void AP_Observer::update()
+void AP_Observer::update(bool armed, bool landed)
 {
     // モータポインタの安全チェック
     AP_Motors* motors = AP::motors();
@@ -507,6 +508,10 @@ void AP_Observer::update()
         current_correction_euler = calculate_correction_euler_from_force(current_filtered_force);
     }
     last_update_ms = get_current_time_ms();
+
+    // Acquisition and steady-state checks are diagnostic-only.  The estimator
+    // has no output path back to attitude or motor control.
+    update_payload_mass_estimator(armed, landed, get_current_time_ms());
 
     // ログをSDカードに記録（毎回記録）
     Write_Observer_Log();
@@ -614,6 +619,339 @@ float AP_Observer::get_axis_phase_command_rad(uint8_t axis) const
     return 0.0f;
 }
 
+bool AP_Observer::get_payload_motor_outputs(uint16_t pwm[4]) const
+{
+    if (hal.rcout == nullptr) {
+        return false;
+    }
+
+    uint32_t seen_mask = 0;
+    for (uint8_t i = 0; i < 4; i++) {
+        const auto func = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
+        const uint32_t mask = SRV_Channels::get_output_channel_mask(func);
+        if (mask == 0 || (mask & (mask - 1U)) != 0U || (seen_mask & mask) != 0U) {
+            return false;
+        }
+        uint8_t chan = 0;
+        if (!SRV_Channels::find_channel(func, chan) || ((1U << chan) != mask)) {
+            return false;
+        }
+        seen_mask |= mask;
+        pwm[i] = hal.rcout->read(chan);
+    }
+    return true;
+}
+
+bool AP_Observer::get_payload_battery_voltage(float &voltage, uint32_t now_ms, uint32_t max_age_ms) const
+{
+    voltage = AP_Logger::quiet_nanf();
+#if AP_BATTERY_ENABLED
+    AP_BattMonitor &battery = AP::battery();
+    voltage = battery.voltage(0);
+    if (!battery.healthy(0) || !isfinite(voltage) || !(voltage > 0.0f)) {
+        return false;
+    }
+    const uint32_t last_healthy_ms = battery.get_last_healthy_ms(0);
+    return max_age_ms == 0 || (last_healthy_ms != 0 && now_ms - last_healthy_ms <= max_age_ms);
+#else
+    return false;
+#endif
+}
+
+void AP_Observer::clear_payload_samples()
+{
+    payload_sample_count = 0;
+    payload_sample_head = 0;
+    payload_mean_z_v = 0.0f;
+    payload_stddev_v = 0.0f;
+}
+
+void AP_Observer::append_payload_sample(uint32_t now_ms, float z_v)
+{
+    payload_samples[payload_sample_head] = {now_ms, z_v};
+    payload_sample_head = (payload_sample_head + 1U) % PAYLOAD_WINDOW_SAMPLES;
+    if (payload_sample_count < PAYLOAD_WINDOW_SAMPLES) {
+        payload_sample_count++;
+    }
+    calculate_payload_window_statistics();
+}
+
+void AP_Observer::calculate_payload_window_statistics()
+{
+    if (payload_sample_count == 0) {
+        payload_mean_z_v = 0.0f;
+        payload_stddev_v = 0.0f;
+        return;
+    }
+
+    const uint8_t oldest = (payload_sample_head + PAYLOAD_WINDOW_SAMPLES - payload_sample_count) % PAYLOAD_WINDOW_SAMPLES;
+    double sum = 0.0;
+    for (uint8_t i = 0; i < payload_sample_count; i++) {
+        const uint8_t index = (oldest + i) % PAYLOAD_WINDOW_SAMPLES;
+        sum += payload_samples[index].z_v;
+    }
+    payload_mean_z_v = static_cast<float>(sum / payload_sample_count);
+
+    const uint8_t stddev_count = MIN(payload_sample_count, PAYLOAD_STDDEV_SAMPLES);
+    const uint8_t stddev_oldest = (payload_sample_head + PAYLOAD_WINDOW_SAMPLES - stddev_count) % PAYLOAD_WINDOW_SAMPLES;
+    double recent_sum = 0.0;
+    for (uint8_t i = 0; i < stddev_count; i++) {
+        const uint8_t index = (stddev_oldest + i) % PAYLOAD_WINDOW_SAMPLES;
+        recent_sum += payload_samples[index].z_v;
+    }
+    const double recent_mean = recent_sum / stddev_count;
+    double squared_deviation_sum = 0.0;
+    for (uint8_t i = 0; i < stddev_count; i++) {
+        const uint8_t index = (stddev_oldest + i) % PAYLOAD_WINDOW_SAMPLES;
+        const double deviation = payload_samples[index].z_v - recent_mean;
+        squared_deviation_sum += deviation * deviation;
+    }
+    payload_stddev_v = (stddev_count > 1U)
+        ? static_cast<float>(sqrt(squared_deviation_sum / (stddev_count - 1U)))
+        : 0.0f;
+}
+
+void AP_Observer::confirm_payload_mass(uint32_t now_ms)
+{
+    const double mass = 0.37976916525795956 * static_cast<double>(payload_mean_z_v) - 3.102909296984804;
+    payload_mass_kg = static_cast<float>(mass);
+    payload_last_confirm_us = static_cast<uint64_t>(now_ms) * 1000ULL;
+    payload_last_commit_ms = now_ms;
+    payload_state = PayloadMassState::VALID;
+    payload_stop_reason = PayloadStopReason::NONE;
+    payload_collecting = true;
+}
+
+void AP_Observer::reset_payload_mass_estimator(PayloadStopReason reason)
+{
+    clear_payload_samples();
+    payload_state = PayloadMassState::UNINITIALIZED;
+    payload_stop_reason = reason;
+    payload_collecting = false;
+    payload_stable_start_ms = 0;
+    payload_last_commit_ms = 0;
+    payload_last_confirm_us = 0;
+    payload_mass_kg = 0.0f;
+}
+
+void AP_Observer::interrupt_payload_mass_estimator(PayloadStopReason reason)
+{
+    clear_payload_samples();
+    payload_collecting = false;
+    payload_stable_start_ms = 0;
+    payload_last_commit_ms = 0;
+    payload_stop_reason = reason;
+
+    if (payload_state == PayloadMassState::VALID || payload_state == PayloadMassState::HOLD) {
+        payload_state = PayloadMassState::HOLD;
+    } else {
+        payload_state = PayloadMassState::UNINITIALIZED;
+        payload_last_confirm_us = 0;
+        payload_mass_kg = 0.0f;
+    }
+}
+
+AP_Observer::PayloadStopReason AP_Observer::stop_reason_from_start_condition(const Vector2f &velocity_ne,
+                                                                              float velocity_down,
+                                                                              float roll_pitch_rate_deg_s) const
+{
+    if (velocity_ne.length() > 0.15f) {
+        return PayloadStopReason::HORIZONTAL_MOTION;
+    }
+    if (fabsf(velocity_down) > 0.10f) {
+        return PayloadStopReason::VERTICAL_MOTION;
+    }
+    if (roll_pitch_rate_deg_s > 5.0f) {
+        return PayloadStopReason::ROTATION;
+    }
+    return PayloadStopReason::NONE;
+}
+
+void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_t now_ms)
+{
+    if (!armed) {
+        if (payload_state != PayloadMassState::UNINITIALIZED ||
+            payload_stop_reason != PayloadStopReason::DISARMED ||
+            payload_last_confirm_us != 0 ||
+            !is_zero(payload_mass_kg)) {
+            reset_payload_mass_estimator(PayloadStopReason::DISARMED);
+        }
+    }
+
+    if (payload_last_attempt_ms != 0 && now_ms - payload_last_attempt_ms < PAYLOAD_SAMPLE_PERIOD_MS) {
+        return;
+    }
+    const uint32_t attempt_delta_ms = (payload_last_attempt_ms == 0) ? 0 : now_ms - payload_last_attempt_ms;
+    payload_last_attempt_ms = now_ms;
+
+    if (!armed) {
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    if (attempt_delta_ms > PAYLOAD_MAX_SAMPLE_GAP_MS) {
+        interrupt_payload_mass_estimator(PayloadStopReason::SAMPLE_GAP);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    if (landed) {
+        interrupt_payload_mass_estimator(PayloadStopReason::LANDED);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    Vector3f velocity_ned;
+    if (!AP::ahrs().get_velocity_NED(velocity_ned) ||
+        !isfinite(velocity_ned.x) || !isfinite(velocity_ned.y) || !isfinite(velocity_ned.z)) {
+        interrupt_payload_mass_estimator(PayloadStopReason::VELOCITY_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    if (!AP::ins().get_gyro_health()) {
+        interrupt_payload_mass_estimator(PayloadStopReason::GYRO_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    uint16_t pwm[4] = {};
+    if (!get_payload_motor_outputs(pwm)) {
+        interrupt_payload_mass_estimator(PayloadStopReason::MOTORS_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    float voltage = 0.0f;
+    if (!get_payload_battery_voltage(voltage, now_ms, PAYLOAD_MAX_INPUT_AGE_MS)) {
+        interrupt_payload_mass_estimator(PayloadStopReason::BATTERY_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    const Vector3f gyro = AP::ahrs().get_gyro();
+    const float roll_pitch_rate_deg_s = degrees(safe_sqrt(sq(gyro.x) + sq(gyro.y)));
+    const Vector2f velocity_ne = velocity_ned.xy();
+    const PayloadStopReason start_reason = stop_reason_from_start_condition(velocity_ne,
+                                                                            velocity_ned.z,
+                                                                            roll_pitch_rate_deg_s);
+
+    if (start_reason == PayloadStopReason::NONE) {
+        if (payload_stable_start_ms == 0) {
+            payload_stable_start_ms = now_ms;
+        }
+    } else {
+        payload_stable_start_ms = 0;
+    }
+
+    if (payload_state == PayloadMassState::VALID) {
+        PayloadStopReason stop_reason = PayloadStopReason::NONE;
+        if (velocity_ne.length() >= 0.25f) {
+            stop_reason = PayloadStopReason::HORIZONTAL_MOTION;
+        } else if (fabsf(velocity_ned.z) >= 0.20f) {
+            stop_reason = PayloadStopReason::VERTICAL_MOTION;
+        } else if (roll_pitch_rate_deg_s >= 10.0f) {
+            stop_reason = PayloadStopReason::ROTATION;
+        }
+        if (stop_reason != PayloadStopReason::NONE) {
+            interrupt_payload_mass_estimator(stop_reason);
+            Write_Automatic_Payload_Mass_Log(now_ms);
+            return;
+        }
+    } else if (payload_collecting && start_reason != PayloadStopReason::NONE) {
+        if (payload_state == PayloadMassState::HOLD) {
+            interrupt_payload_mass_estimator(start_reason);
+        } else {
+            reset_payload_mass_estimator(start_reason);
+        }
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    if (!payload_collecting) {
+        if (payload_stable_start_ms == 0 ||
+            now_ms - payload_stable_start_ms < PAYLOAD_STABLE_TIME_MS) {
+            if (payload_state == PayloadMassState::UNINITIALIZED && start_reason != PayloadStopReason::NONE) {
+                payload_stop_reason = start_reason;
+            }
+            Write_Automatic_Payload_Mass_Log(now_ms);
+            return;
+        }
+        clear_payload_samples();
+        payload_collecting = true;
+        if (payload_state == PayloadMassState::UNINITIALIZED) {
+            payload_state = PayloadMassState::COLLECTING;
+            payload_stop_reason = PayloadStopReason::NONE;
+        }
+    }
+
+    const double mean_pwm = (static_cast<double>(pwm[0]) + static_cast<double>(pwm[1]) +
+                             static_cast<double>(pwm[2]) + static_cast<double>(pwm[3])) * 0.25;
+    const float z_v = static_cast<float>(((mean_pwm - 1000.0) / 1000.0) * static_cast<double>(voltage));
+    append_payload_sample(now_ms, z_v);
+
+    if (payload_state != PayloadMassState::VALID &&
+        payload_sample_count >= PAYLOAD_STDDEV_SAMPLES &&
+        payload_stddev_v > PAYLOAD_STDDEV_START_MAX_V) {
+        interrupt_payload_mass_estimator(PayloadStopReason::INPUT_VARIANCE);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    if (payload_sample_count == PAYLOAD_WINDOW_SAMPLES) {
+        if (payload_state != PayloadMassState::VALID ||
+            now_ms - payload_last_commit_ms >= PAYLOAD_UPDATE_PERIOD_MS) {
+            confirm_payload_mass(now_ms);
+        }
+    }
+
+    if (payload_state == PayloadMassState::VALID &&
+        payload_sample_count >= PAYLOAD_STDDEV_SAMPLES &&
+        payload_stddev_v >= PAYLOAD_STDDEV_STOP_MIN_V) {
+        interrupt_payload_mass_estimator(PayloadStopReason::INPUT_VARIANCE);
+    }
+
+    Write_Automatic_Payload_Mass_Log(now_ms);
+}
+
+void AP_Observer::Write_Automatic_Payload_Mass_Log(uint32_t now_ms)
+{
+#if HAL_LOGGING_ENABLED
+    AP_Logger *logger = AP_Logger::get_singleton();
+    if (logger == nullptr) {
+        return;
+    }
+
+    uint32_t window_ms = 0;
+    if (payload_sample_count != 0) {
+        const uint8_t oldest = (payload_sample_head + PAYLOAD_WINDOW_SAMPLES - payload_sample_count) % PAYLOAD_WINDOW_SAMPLES;
+        window_ms = now_ms - payload_samples[oldest].time_ms + PAYLOAD_SAMPLE_PERIOD_MS;
+    }
+    const float stddev_v = (payload_sample_count >= PAYLOAD_STDDEV_SAMPLES)
+        ? payload_stddev_v
+        : AP_Logger::quiet_nanf();
+    uint32_t confirm_age_ms = 0;
+    if (payload_last_confirm_us != 0) {
+        const uint64_t confirm_ms = payload_last_confirm_us / 1000ULL;
+        confirm_age_ms = (now_ms >= confirm_ms) ? static_cast<uint32_t>(now_ms - confirm_ms) : 0;
+    }
+    const float mass_kg = (payload_state == PayloadMassState::UNINITIALIZED) ? 0.0f : payload_mass_kg;
+
+    logger->Write("OBMA", "TimeUS,Mass,State,Stop,MeanZ,StdDev,N,WinMS,AgeMS,LastUS",
+                  "s---------", "F---------", "QfBBffHIIQ",
+                  get_current_time_us(),
+                  mass_kg,
+                  static_cast<uint8_t>(payload_state),
+                  static_cast<uint8_t>(payload_stop_reason),
+                  payload_mean_z_v,
+                  stddev_v,
+                  payload_sample_count,
+                  window_ms,
+                  confirm_age_ms,
+                  payload_last_confirm_us);
+#endif
+}
+
 // ログをSDカードに記録
 void AP_Observer::Write_Observer_Log()
 {
@@ -710,38 +1048,9 @@ void AP_Observer::Write_Payload_Mass_Log()
     }
 
     uint16_t pwm[4] = {};
-    bool motors_ok = true;
-    if (hal.rcout == nullptr) {
-        motors_ok = false;
-    } else {
-        uint32_t seen_mask = 0;
-        for (uint8_t i = 0; i < 4; i++) {
-            const auto func = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
-            const uint32_t mask = SRV_Channels::get_output_channel_mask(func);
-            if (mask == 0 || (mask & (mask - 1U)) != 0U || (seen_mask & mask) != 0U) {
-                motors_ok = false;
-                continue;
-            }
-            uint8_t chan = 0;
-            if (!SRV_Channels::find_channel(func, chan) || ((1U << chan) != mask)) {
-                motors_ok = false;
-                continue;
-            }
-            seen_mask |= mask;
-            pwm[i] = hal.rcout->read(chan);
-        }
-    }
-
+    const bool motors_ok = get_payload_motor_outputs(pwm);
     float volt = AP_Logger::quiet_nanf();
-    bool volt_ok = false;
-#if AP_BATTERY_ENABLED
-    {
-        AP_BattMonitor &battery = AP::battery();
-        const float v = battery.voltage(0);
-        volt = v;
-        volt_ok = battery.healthy(0) && isfinite(v) && (v > 0.0f);
-    }
-#endif
+    const bool volt_ok = get_payload_battery_voltage(volt, AP_HAL::millis(), 0);
 
     double mass = AP_Logger::quiet_nan();
     if (motors_ok && volt_ok) {

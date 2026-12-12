@@ -14,7 +14,7 @@ class AP_Observer
 {
 public:
     void init();
-    void update();
+    void update(bool armed, bool landed);
 
     // ゲッター関数
     Quaternion get_correction_quaternion() const
@@ -211,6 +211,71 @@ private:
 
     // M3 passive payload-mass log (logger-only, no control feedback)
     void Write_Payload_Mass_Log();
+
+    enum class PayloadMassState : uint8_t {
+        UNINITIALIZED = 0,
+        COLLECTING = 1,
+        VALID = 2,
+        HOLD = 3,
+    };
+
+    enum class PayloadStopReason : uint8_t {
+        NONE = 0,
+        DISARMED = 1,
+        LANDED = 2,
+        VELOCITY_INVALID = 3,
+        GYRO_INVALID = 4,
+        MOTORS_INVALID = 5,
+        BATTERY_INVALID = 6,
+        SAMPLE_GAP = 7,
+        HORIZONTAL_MOTION = 8,
+        VERTICAL_MOTION = 9,
+        ROTATION = 10,
+        INPUT_VARIANCE = 11,
+    };
+
+    struct PayloadMassSample {
+        uint32_t time_ms;
+        float z_v;
+    };
+
+    static constexpr uint8_t PAYLOAD_WINDOW_SAMPLES = 100;
+    static constexpr uint32_t PAYLOAD_SAMPLE_PERIOD_MS = 100;
+    static constexpr uint32_t PAYLOAD_MAX_SAMPLE_GAP_MS = 250;
+    static constexpr uint32_t PAYLOAD_MAX_INPUT_AGE_MS = 250;
+    static constexpr uint32_t PAYLOAD_STABLE_TIME_MS = 2000;
+    static constexpr uint32_t PAYLOAD_UPDATE_PERIOD_MS = 1000;
+    static constexpr uint8_t PAYLOAD_STDDEV_SAMPLES = 40;
+    static constexpr float PAYLOAD_STDDEV_START_MAX_V = 0.12f;
+    static constexpr float PAYLOAD_STDDEV_STOP_MIN_V = 0.18f;
+
+    PayloadMassState payload_state = PayloadMassState::UNINITIALIZED;
+    PayloadStopReason payload_stop_reason = PayloadStopReason::NONE;
+    PayloadMassSample payload_samples[PAYLOAD_WINDOW_SAMPLES];
+    uint8_t payload_sample_count = 0;
+    uint8_t payload_sample_head = 0;
+    bool payload_collecting = false;
+    uint32_t payload_stable_start_ms = 0;
+    uint32_t payload_last_attempt_ms = 0;
+    uint32_t payload_last_commit_ms = 0;
+    uint64_t payload_last_confirm_us = 0;
+    float payload_mass_kg = 0.0f;
+    float payload_mean_z_v = 0.0f;
+    float payload_stddev_v = 0.0f;
+
+    void update_payload_mass_estimator(bool armed, bool landed, uint32_t now_ms);
+    void reset_payload_mass_estimator(PayloadStopReason reason);
+    void interrupt_payload_mass_estimator(PayloadStopReason reason);
+    void clear_payload_samples();
+    void append_payload_sample(uint32_t now_ms, float z_v);
+    void calculate_payload_window_statistics();
+    void confirm_payload_mass(uint32_t now_ms);
+    void Write_Automatic_Payload_Mass_Log(uint32_t now_ms);
+    bool get_payload_motor_outputs(uint16_t pwm[4]) const;
+    bool get_payload_battery_voltage(float &voltage, uint32_t now_ms, uint32_t max_age_ms) const;
+    PayloadStopReason stop_reason_from_start_condition(const Vector2f &velocity_ne,
+                                                       float velocity_down,
+                                                       float roll_pitch_rate_deg_s) const;
 
     // 揺れ制御のゲイン
     // ローパスフィルタのカットオフ周波数 [Hz]（パラメータ化）
