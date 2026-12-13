@@ -233,6 +233,8 @@ private:
         ROTATION = 10,
         INPUT_VARIANCE = 11,
     };
+    // Codes 3, 4, 8, 9, 10 and 11 remain reserved so existing OBMA reason
+    // numbering stays compatible.  Threshold-free M3 no longer emits them.
 
     struct PayloadMassSample {
         uint32_t time_ms;
@@ -243,11 +245,9 @@ private:
     static constexpr uint32_t PAYLOAD_SAMPLE_PERIOD_MS = 100;
     static constexpr uint32_t PAYLOAD_MAX_SAMPLE_GAP_MS = 250;
     static constexpr uint32_t PAYLOAD_MAX_INPUT_AGE_MS = 250;
-    static constexpr uint32_t PAYLOAD_STABLE_TIME_MS = 2000;
     static constexpr uint32_t PAYLOAD_UPDATE_PERIOD_MS = 1000;
+    // Retained only for the diagnostic StdDev field; variance does not gate M3.
     static constexpr uint8_t PAYLOAD_STDDEV_SAMPLES = 40;
-    static constexpr float PAYLOAD_STDDEV_START_MAX_V = 0.12f;
-    static constexpr float PAYLOAD_STDDEV_STOP_MIN_V = 0.18f;
 
     PayloadMassState payload_state = PayloadMassState::UNINITIALIZED;
     PayloadStopReason payload_stop_reason = PayloadStopReason::NONE;
@@ -255,7 +255,6 @@ private:
     uint8_t payload_sample_count = 0;
     uint8_t payload_sample_head = 0;
     bool payload_collecting = false;
-    uint32_t payload_stable_start_ms = 0;
     uint32_t payload_last_attempt_ms = 0;
     uint32_t payload_last_commit_ms = 0;
     uint64_t payload_last_confirm_us = 0;
@@ -273,9 +272,6 @@ private:
     void Write_Automatic_Payload_Mass_Log(uint32_t now_ms);
     bool get_payload_motor_outputs(uint16_t pwm[4]) const;
     bool get_payload_battery_voltage(float &voltage, uint32_t now_ms, uint32_t max_age_ms) const;
-    PayloadStopReason stop_reason_from_start_condition(const Vector2f &velocity_ne,
-                                                       float velocity_down,
-                                                       float roll_pitch_rate_deg_s) const;
 
     // 揺れ制御のゲイン
     // ローパスフィルタのカットオフ周波数 [Hz]（パラメータ化）

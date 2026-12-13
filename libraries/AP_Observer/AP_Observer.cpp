@@ -692,7 +692,9 @@ void AP_Observer::calculate_payload_window_statistics()
     }
     payload_mean_z_v = static_cast<float>(sum / payload_sample_count);
 
-    const uint8_t stddev_count = MIN(payload_sample_count, PAYLOAD_STDDEV_SAMPLES);
+    const uint8_t stddev_count = (payload_sample_count < PAYLOAD_STDDEV_SAMPLES)
+        ? payload_sample_count
+        : static_cast<uint8_t>(PAYLOAD_STDDEV_SAMPLES);
     const uint8_t stddev_oldest = (payload_sample_head + PAYLOAD_WINDOW_SAMPLES - stddev_count) % PAYLOAD_WINDOW_SAMPLES;
     double recent_sum = 0.0;
     for (uint8_t i = 0; i < stddev_count; i++) {
@@ -728,7 +730,6 @@ void AP_Observer::reset_payload_mass_estimator(PayloadStopReason reason)
     payload_state = PayloadMassState::UNINITIALIZED;
     payload_stop_reason = reason;
     payload_collecting = false;
-    payload_stable_start_ms = 0;
     payload_last_commit_ms = 0;
     payload_last_confirm_us = 0;
     payload_mass_kg = 0.0f;
@@ -738,7 +739,6 @@ void AP_Observer::interrupt_payload_mass_estimator(PayloadStopReason reason)
 {
     clear_payload_samples();
     payload_collecting = false;
-    payload_stable_start_ms = 0;
     payload_last_commit_ms = 0;
     payload_stop_reason = reason;
 
@@ -749,22 +749,6 @@ void AP_Observer::interrupt_payload_mass_estimator(PayloadStopReason reason)
         payload_last_confirm_us = 0;
         payload_mass_kg = 0.0f;
     }
-}
-
-AP_Observer::PayloadStopReason AP_Observer::stop_reason_from_start_condition(const Vector2f &velocity_ne,
-                                                                              float velocity_down,
-                                                                              float roll_pitch_rate_deg_s) const
-{
-    if (velocity_ne.length() > 0.15f) {
-        return PayloadStopReason::HORIZONTAL_MOTION;
-    }
-    if (fabsf(velocity_down) > 0.10f) {
-        return PayloadStopReason::VERTICAL_MOTION;
-    }
-    if (roll_pitch_rate_deg_s > 5.0f) {
-        return PayloadStopReason::ROTATION;
-    }
-    return PayloadStopReason::NONE;
 }
 
 void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_t now_ms)
@@ -801,20 +785,6 @@ void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_
         return;
     }
 
-    Vector3f velocity_ned;
-    if (!AP::ahrs().get_velocity_NED(velocity_ned) ||
-        !isfinite(velocity_ned.x) || !isfinite(velocity_ned.y) || !isfinite(velocity_ned.z)) {
-        interrupt_payload_mass_estimator(PayloadStopReason::VELOCITY_INVALID);
-        Write_Automatic_Payload_Mass_Log(now_ms);
-        return;
-    }
-
-    if (!AP::ins().get_gyro_health()) {
-        interrupt_payload_mass_estimator(PayloadStopReason::GYRO_INVALID);
-        Write_Automatic_Payload_Mass_Log(now_ms);
-        return;
-    }
-
     uint16_t pwm[4] = {};
     if (!get_payload_motor_outputs(pwm)) {
         interrupt_payload_mass_estimator(PayloadStopReason::MOTORS_INVALID);
@@ -829,54 +799,9 @@ void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_
         return;
     }
 
-    const Vector3f gyro = AP::ahrs().get_gyro();
-    const float roll_pitch_rate_deg_s = degrees(safe_sqrt(sq(gyro.x) + sq(gyro.y)));
-    const Vector2f velocity_ne = velocity_ned.xy();
-    const PayloadStopReason start_reason = stop_reason_from_start_condition(velocity_ne,
-                                                                            velocity_ned.z,
-                                                                            roll_pitch_rate_deg_s);
-
-    if (start_reason == PayloadStopReason::NONE) {
-        if (payload_stable_start_ms == 0) {
-            payload_stable_start_ms = now_ms;
-        }
-    } else {
-        payload_stable_start_ms = 0;
-    }
-
-    if (payload_state == PayloadMassState::VALID) {
-        PayloadStopReason stop_reason = PayloadStopReason::NONE;
-        if (velocity_ne.length() >= 0.25f) {
-            stop_reason = PayloadStopReason::HORIZONTAL_MOTION;
-        } else if (fabsf(velocity_ned.z) >= 0.20f) {
-            stop_reason = PayloadStopReason::VERTICAL_MOTION;
-        } else if (roll_pitch_rate_deg_s >= 10.0f) {
-            stop_reason = PayloadStopReason::ROTATION;
-        }
-        if (stop_reason != PayloadStopReason::NONE) {
-            interrupt_payload_mass_estimator(stop_reason);
-            Write_Automatic_Payload_Mass_Log(now_ms);
-            return;
-        }
-    } else if (payload_collecting && start_reason != PayloadStopReason::NONE) {
-        if (payload_state == PayloadMassState::HOLD) {
-            interrupt_payload_mass_estimator(start_reason);
-        } else {
-            reset_payload_mass_estimator(start_reason);
-        }
-        Write_Automatic_Payload_Mass_Log(now_ms);
-        return;
-    }
-
     if (!payload_collecting) {
-        if (payload_stable_start_ms == 0 ||
-            now_ms - payload_stable_start_ms < PAYLOAD_STABLE_TIME_MS) {
-            if (payload_state == PayloadMassState::UNINITIALIZED && start_reason != PayloadStopReason::NONE) {
-                payload_stop_reason = start_reason;
-            }
-            Write_Automatic_Payload_Mass_Log(now_ms);
-            return;
-        }
+        // The first valid airborne motor/voltage sample starts a fresh window
+        // immediately.  Motion and input variance are diagnostics, not gates.
         clear_payload_samples();
         payload_collecting = true;
         if (payload_state == PayloadMassState::UNINITIALIZED) {
@@ -890,25 +815,11 @@ void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_
     const float z_v = static_cast<float>(((mean_pwm - 1000.0) / 1000.0) * static_cast<double>(voltage));
     append_payload_sample(now_ms, z_v);
 
-    if (payload_state != PayloadMassState::VALID &&
-        payload_sample_count >= PAYLOAD_STDDEV_SAMPLES &&
-        payload_stddev_v > PAYLOAD_STDDEV_START_MAX_V) {
-        interrupt_payload_mass_estimator(PayloadStopReason::INPUT_VARIANCE);
-        Write_Automatic_Payload_Mass_Log(now_ms);
-        return;
-    }
-
     if (payload_sample_count == PAYLOAD_WINDOW_SAMPLES) {
         if (payload_state != PayloadMassState::VALID ||
             now_ms - payload_last_commit_ms >= PAYLOAD_UPDATE_PERIOD_MS) {
             confirm_payload_mass(now_ms);
         }
-    }
-
-    if (payload_state == PayloadMassState::VALID &&
-        payload_sample_count >= PAYLOAD_STDDEV_SAMPLES &&
-        payload_stddev_v >= PAYLOAD_STDDEV_STOP_MIN_V) {
-        interrupt_payload_mass_estimator(PayloadStopReason::INPUT_VARIANCE);
     }
 
     Write_Automatic_Payload_Mass_Log(now_ms);
