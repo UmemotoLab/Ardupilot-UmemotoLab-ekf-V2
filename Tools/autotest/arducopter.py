@@ -10413,7 +10413,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.context_pop()
 
     def TestObserverPayloadMassHover(self):
-        '''Test automatic M3 payload-mass acquisition, hold and resume'''
+        '''Test threshold-free automatic M3 payload-mass acquisition, hold and resume'''
         self.context_push()
         try:
             import numpy
@@ -10433,13 +10433,22 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.reboot_sitl()
 
             self.takeoff(10, mode='ALT_HOLD')
-            self.delay_sim_time(30, reason="first 2s qualification, 10s window and rolling updates")
+            self.delay_sim_time(15, reason="threshold-free 10s acquisition and rolling updates")
 
             self.change_mode('LOITER')
-            self.set_rc(2, 1650)
-            self.delay_sim_time(1, reason="leave the stable-speed envelope")
+            motion_start_us = int(self.get_sim_time() * 1.0e6)
+            self.set_rc(2, 1800)
+            self.delay_sim_time(4, reason="fly faster than the former horizontal and rate gates")
             self.set_rc(2, 1500)
-            self.delay_sim_time(25, reason="settle after motion then collect a fresh 10s window")
+            self.delay_sim_time(4, reason="allow deceleration and continued rolling updates")
+            motion_end_us = int(self.get_sim_time() * 1.0e6)
+
+            battery_invalid_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameter('BATT_MONITOR', 0)
+            self.delay_sim_time(1, reason="age out battery telemetry and force HOLD while airborne")
+            self.set_parameter('BATT_MONITOR', 4)
+            battery_restore_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(15, reason="rebuild a fresh 100-sample window after input recovery")
 
             self.do_RTL()
             self.wait_disarmed()
@@ -10447,14 +10456,27 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             mlog = self.dfreader_for_current_onboard_log()
             obm3 = []
             obma = []
+            rate = []
+            xkf1 = []
+            battery = []
+            arm = []
             while True:
-                message = mlog.recv_match(type=['OBM3', 'OBMA'], blocking=False)
+                message = mlog.recv_match(type=['OBM3', 'OBMA', 'RATE', 'XKF1', 'BAT', 'ARM'], blocking=False)
                 if message is None:
                     break
-                if message.get_type() == 'OBM3':
+                message_type = message.get_type()
+                if message_type == 'OBM3':
                     obm3.append(message)
-                else:
+                elif message_type == 'OBMA':
                     obma.append(message)
+                elif message_type == 'RATE':
+                    rate.append(message)
+                elif message_type == 'XKF1':
+                    xkf1.append(message)
+                elif message_type == 'BAT' and message.Inst == 0:
+                    battery.append(message)
+                else:
+                    arm.append(message)
 
             if not obm3:
                 raise NotAchievedException("No OBM3 messages found")
@@ -10502,6 +10524,14 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if not (9.5 <= first_window_s <= 10.5):
                 raise NotAchievedException(f"First 10s window duration was {first_window_s:.3f}s")
 
+            arm_up = [row for row in arm if row.ArmState == 1]
+            if not arm_up:
+                raise NotAchievedException("No direct ARM=1 evidence")
+            first_arm_us = arm_up[0].TimeUS
+            first_collect_after_arm_s = (obma[first_collecting].TimeUS - first_arm_us) * 1.0e-6
+            if first_collect_after_arm_s < 0:
+                raise NotAchievedException("Collection started before arming")
+
             model_a = 0.37976916525795956
             model_b = -3.102909296984804
             expected_at_9v = model_a * 9.0 + model_b
@@ -10514,13 +10544,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     f"Mass/MeanZ calibration mismatch: mass={initial_valid.Mass} expected={expected_mass}")
 
             first_hold = hold_indices[0]
+            if obma[first_hold].Stop != 6:
+                raise NotAchievedException(
+                    f"Battery invalidity did not produce HOLD reason 6: stop={obma[first_hold].Stop}")
+            if not (battery_invalid_us <= obma[first_hold].TimeUS <= battery_restore_us + 500000):
+                raise NotAchievedException(
+                    f"Battery HOLD time {obma[first_hold].TimeUS} was outside the injected interval")
             valid_before_hold = [row for row in obma[:first_hold] if row.State == 2]
             last_valid_before_hold = valid_before_hold[-1]
-            commit_times = [valid_before_hold[0].TimeUS]
+            commit_times = [valid_before_hold[0].LastUS]
             last_confirm_time = valid_before_hold[0].LastUS
             for row in valid_before_hold[1:]:
                 if row.LastUS != last_confirm_time:
-                    commit_times.append(row.TimeUS)
+                    commit_times.append(row.LastUS)
                     last_confirm_time = row.LastUS
                     expected_mass = model_a * row.MeanZ + model_b
                     if abs(row.Mass - expected_mass) > 2.0e-5:
@@ -10531,6 +10567,37 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             commit_deltas = numpy.diff(commit_times) * 1.0e-6
             if numpy.min(commit_deltas) < 0.8 or numpy.max(commit_deltas) > 1.2:
                 raise NotAchievedException(f"Rolling commit cadence was {commit_deltas}")
+
+            motion_rows = [row for row in obma if motion_start_us <= row.TimeUS <= motion_end_us]
+            if any(row.State == 3 for row in motion_rows):
+                raise NotAchievedException("Motion produced a HOLD in threshold-free M3")
+            motion_commits = [time for time in commit_times if motion_start_us <= time <= motion_end_us]
+            if len(motion_commits) < 2:
+                raise NotAchievedException(f"Too few rolling updates during motion: {len(motion_commits)}")
+
+            motion_rate = [row for row in rate if motion_start_us <= row.TimeUS <= motion_end_us]
+            if not motion_rate:
+                raise NotAchievedException("No RATE samples during motion")
+            motion_rate_peak = max(numpy.hypot(row.R, row.P) for row in motion_rate)
+            if motion_rate_peak <= 30.0:
+                raise NotAchievedException(
+                    f"Motion did not exceed the former 30 deg/s rate stop: {motion_rate_peak:.2f}")
+
+            motion_xkf1 = [row for row in xkf1 if motion_start_us <= row.TimeUS <= motion_end_us]
+            if not motion_xkf1:
+                raise NotAchievedException("No XKF1 samples during motion")
+            motion_speed_peak = max(numpy.hypot(row.VN, row.VE) for row in motion_xkf1)
+            if motion_speed_peak <= 0.25:
+                raise NotAchievedException(
+                    f"Motion did not exceed the former 0.25 m/s horizontal stop: {motion_speed_peak:.3f}")
+
+            if not numpy.isfinite(valid_before_hold[0].StdDev):
+                raise NotAchievedException("rV StdDev diagnostic was unavailable at first confirmation")
+            forbidden_stops = {3, 4, 8, 9, 10, 11}
+            forbidden_rows = [row for row in obma if row.Stop in forbidden_stops]
+            if forbidden_rows:
+                raise NotAchievedException(
+                    f"Threshold-free M3 emitted a legacy gate stop: {forbidden_rows[0].Stop}")
 
             held_mass = last_valid_before_hold.Mass
             resumed_indices = [i for i in valid_indices if i > first_hold]
@@ -10544,8 +10611,45 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 raise NotAchievedException(
                     f"Fresh resume was not a complete clean window: N={resumed.N} Stop={resumed.Stop}")
             candidate_rows = [row for row in obma[first_hold:resumed_indices[0]] if row.N > 0]
-            if not candidate_rows or candidate_rows[0].N > 20:
+            if not candidate_rows or candidate_rows[0].N != 1:
                 raise NotAchievedException("Resume candidate was not rebuilt from fresh samples")
+            flight_battery = [
+                row for row in battery
+                if obma[first_collecting].TimeUS <= row.TimeUS <= obma[-1].TimeUS
+            ]
+            if len(flight_battery) < 3:
+                raise NotAchievedException("Insufficient battery telemetry for freshness check")
+            battery_gaps = numpy.diff([row.TimeUS for row in flight_battery])
+            recovery_index = int(numpy.argmax(battery_gaps))
+            if battery_gaps[recovery_index] <= 250000:
+                raise NotAchievedException(
+                    f"Battery telemetry did not exceed the freshness limit: {battery_gaps[recovery_index]}us")
+            battery_voltage_recovery_us = flight_battery[recovery_index + 1].TimeUS
+            if candidate_rows[0].TimeUS < battery_voltage_recovery_us:
+                raise NotAchievedException("Resume candidate started before input recovery")
+
+            landing_holds = [i for i in hold_indices if i > resumed_indices[0] and obma[i].Stop == 2]
+            if not landing_holds:
+                raise NotAchievedException("Landing did not produce HOLD reason 2 after resume")
+            first_landing_hold = landing_holds[0]
+            valid_before_landing = [row for row in obma[resumed_indices[0]:first_landing_hold] if row.State == 2]
+            if not valid_before_landing:
+                raise NotAchievedException("No VALID updates preceded landing HOLD")
+            held_at_landing = valid_before_landing[-1].Mass
+            landing_hold_rows = [row for row in obma[first_landing_hold:] if row.State == 3]
+            if any(abs(row.Mass - held_at_landing) > 2.0e-6 for row in landing_hold_rows):
+                raise NotAchievedException("Landing HOLD changed the last confirmed value")
+
+            descent_xkf1 = [
+                row for row in xkf1
+                if resumed.TimeUS <= row.TimeUS <= obma[first_landing_hold].TimeUS
+            ]
+            if not descent_xkf1:
+                raise NotAchievedException("No XKF1 samples during RTL")
+            descent_speed_peak = max(abs(row.VD) for row in descent_xkf1)
+            if descent_speed_peak <= 0.20:
+                raise NotAchievedException(
+                    f"RTL descent did not exceed the former 0.20 m/s vertical stop: {descent_speed_peak:.3f}")
 
             final = obma[-1]
             if final.State != 0 or abs(final.Mass) > 1.0e-6 or final.LastUS != 0:
@@ -10560,7 +10664,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 return numpy.diff(times), times
 
             flight_start = obma[first_collecting].TimeUS
-            flight_end = resumed.TimeUS
+            flight_end = final.TimeUS
             obm3_deltas, _ = cadence_us(obm3, flight_start, flight_end)
             if not (0.008 <= numpy.median(obm3_deltas * 1.0e-6) <= 0.012):
                 raise NotAchievedException(f"OBM3 median cadence is not 100Hz: {numpy.median(obm3_deltas)}us")
@@ -10576,8 +10680,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     f"OBMA 95th-percentile cadence exceeded 150ms: {numpy.percentile(obma_deltas, 95)}us")
 
             self.progress(
-                "PASS: payload mass first window %.2fs, %u rolling commits, hold=%s, resume=%s" %
-                (first_window_s, len(commit_times) - 1, first_hold, resumed_indices[0]))
+                "PASS: threshold-free M3 window %.2fs after arm+%.2fs, %u motion commits, "
+                "%.2fdeg/s %.3fm/s, input-hold=%s resume=%s, landing-hold=%s, vertical %.3fm/s" %
+                (first_window_s, first_collect_after_arm_s, len(motion_commits), motion_rate_peak,
+                 motion_speed_peak, first_hold, resumed_indices[0], first_landing_hold, descent_speed_peak))
         finally:
             self.context_pop()
 
