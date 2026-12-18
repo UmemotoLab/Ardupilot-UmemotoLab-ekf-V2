@@ -10760,6 +10760,389 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         finally:
             self.context_pop()
 
+    def TestObserverMassGainNormalization(self):
+        '''Test M3 payload-mass gain normalization and harmonic-only correction'''
+        self.context_push()
+        try:
+            import math
+            import numpy
+
+            self.set_parameters({
+                'LOG_DISARMED': 1,
+                'SIM_BATT_CAP_AH': 0,
+                'SIM_BATT_RES_OHM': 0,
+                'SIM_BATT_VOLTAGE': 10.4,
+                'BATT_LOW_VOLT': 0,
+                'BATT_CRT_VOLT': 0,
+                'BATT_FS_LOW_ACT': 0,
+                'BATT_FS_CRT_ACT': 0,
+            })
+            self.disarm_vehicle()
+            self.reboot_sitl()
+            self.set_parameters({
+                'OBS_CORR_GAIN': 0.1,
+                'OBS_FADE_TH': 0.0,
+                'OBS_PHASE_RLL': 30.0,
+                'OBS_PHASE_PIT': -20.0,
+            })
+            self.delay_sim_time(1, reason="apply Observer parameters")
+            analysis_start_us = int(self.get_sim_time() * 1.0e6)
+
+            self.takeoff(5, mode='ALT_HOLD')
+            self.change_mode('LOITER')
+
+            def excite(reason, step_s=1.5):
+                for pitch, roll in ((1700, 1500), (1300, 1500), (1500, 1700), (1500, 1300)):
+                    self.set_rc(2, pitch)
+                    self.set_rc(1, roll)
+                    self.delay_sim_time(step_s, reason=reason)
+                self.set_rc(1, 1500)
+                self.set_rc(2, 1500)
+                self.delay_sim_time(1, reason="settle after excitation")
+
+            # Default hover throttle confirms a negative M3 mass in SITL and
+            # also provides pre-confirmation COLLECTING samples.
+            self.delay_sim_time(6, reason="collect initial M3 window")
+            excite("negative-mass and pre-confirm excitation")
+
+            self.set_parameter('SIM_FRM_HOVR_THR', 0.49)
+            self.delay_sim_time(18, reason="confirm M3 mass below the gain cap knee")
+            excite("capped-gain mass excitation")
+
+            self.set_parameter('SIM_FRM_HOVR_THR', 0.56)
+            self.delay_sim_time(14, reason="confirm M3 mass near 0.3 kg")
+            excite("0.3 kg mass excitation")
+
+            self.set_parameter('SIM_FRM_HOVR_THR', 0.67)
+            self.delay_sim_time(14, reason="confirm M3 mass near 0.6 kg")
+            excite("0.6 kg mass excitation")
+
+            # Airborne HOLD must retain and use the last confirmed mass.
+            self.set_parameter('BATT_MONITOR', 0)
+            self.delay_sim_time(1, reason="age out battery telemetry for airborne HOLD")
+            excite("airborne HOLD mass retention excitation", step_s=1.0)
+            self.set_parameter('BATT_MONITOR', 4)
+
+            self.change_mode('LAND')
+            self.wait_disarmed()
+            self.delay_sim_time(2, reason="collect disarmed Observer log")
+
+            mlog = self.dfreader_for_current_onboard_log()
+            obsv = []
+            obsd = {0: [], 1: []}
+            obma = []
+            arm = []
+            while True:
+                message = mlog.recv_match(type=['OBSV', 'OBSD', 'OBMA', 'ARM'], blocking=False)
+                if message is None:
+                    break
+                message_type = message.get_type()
+                if message_type == 'OBSV':
+                    obsv.append(message)
+                elif message_type == 'OBSD':
+                    axis = int(message.AX)
+                    if axis in obsd:
+                        obsd[axis].append(message)
+                elif message_type == 'OBMA':
+                    obma.append(message)
+                else:
+                    arm.append(message)
+
+            if not obsv or not obsd[0] or not obsd[1] or not obma or not arm:
+                raise NotAchievedException("Missing Observer, M3 or ARM log data")
+
+            obsv.sort(key=lambda row: row.TimeUS)
+            obsv_times = numpy.asarray([row.TimeUS for row in obsv], dtype=numpy.int64)
+            obma.sort(key=lambda row: row.TimeUS)
+            obma_times = numpy.asarray([row.TimeUS for row in obma], dtype=numpy.int64)
+            arm.sort(key=lambda row: row.TimeUS)
+            arm_times = numpy.asarray([row.TimeUS for row in arm], dtype=numpy.int64)
+            arm_states = numpy.asarray([row.ArmState for row in arm], dtype=numpy.int8)
+
+            obsd0 = sorted(obsd[0], key=lambda row: row.TimeUS)
+            obsd1 = sorted(obsd[1], key=lambda row: row.TimeUS)
+            if len(obsd0) != len(obsd1):
+                raise NotAchievedException(
+                    f"OBSD axis row mismatch: axis0={len(obsd0)} axis1={len(obsd1)}")
+
+            landed_hold_times = [row.TimeUS for row in obma if row.State == 3 and row.Stop == 2]
+            first_landed_hold_us = landed_hold_times[0] if landed_hold_times else None
+            arm_transition_times = [
+                arm[i].TimeUS for i in range(1, len(arm)) if arm[i].ArmState != arm[i - 1].ArmState
+            ]
+
+            corr_gain = 0.1
+            vehicle_mass = 1.658
+            payload_ref_mass = 0.300
+            max_gain_scale = 2.0
+            max_corr_angle = 0.5
+            omega_min = 2.1991
+            omega_max = 5.7180
+
+            def state_at(times, values, time_us, max_delta_us=1500):
+                index = int(numpy.searchsorted(times, time_us + max_delta_us, side='right')) - 1
+                if index < 0:
+                    return None
+                return values[index]
+
+            def obsv_at(time_us):
+                index = int(numpy.searchsorted(obsv_times, time_us))
+                best = None
+                best_delta = None
+                for candidate in (index - 1, index):
+                    if candidate < 0 or candidate >= len(obsv_times):
+                        continue
+                    delta = abs(int(obsv_times[candidate]) - time_us)
+                    if best is None or delta < best_delta:
+                        best = obsv[candidate]
+                        best_delta = delta
+                if best_delta is None or best_delta > 2000:
+                    return None
+                return best
+
+            def near_arm_transition(time_us):
+                return any(abs(int(time_us) - int(t)) <= 50000 for t in arm_transition_times)
+
+            def scale_from_mass(mass_kg):
+                if not numpy.isfinite(mass_kg) or not (mass_kg > 0.0):
+                    return 1.0
+                scale = payload_ref_mass / mass_kg
+                if not numpy.isfinite(scale):
+                    return max_gain_scale
+                return min(scale, max_gain_scale)
+
+            def gain_scale(row, armed, landed):
+                if not armed or landed:
+                    return 1.0
+                confirmed = row.State == 2 or (row.State == 3 and row.LastUS != 0)
+                if not confirmed:
+                    return 1.0
+                return scale_from_mass(float(row.Mass))
+
+            def expected_correction(harmonic_x, harmonic_y, fade_x, fade_y, scale):
+                roll = harmonic_y * corr_gain * scale * fade_y / vehicle_mass
+                pitch = -harmonic_x * corr_gain * scale * fade_x / vehicle_mass
+                roll = max(-max_corr_angle, min(max_corr_angle, roll))
+                pitch = max(-max_corr_angle, min(max_corr_angle, pitch))
+                return roll, pitch
+
+            max_harmonic_error = 0.0
+            max_total_force_error = 0.0
+            dc_samples = 0
+            checked = 0
+            scale_samples = {
+                'pre_confirm': 0,
+                'negative': 0,
+                'near_0_3': 0,
+                'near_0_6': 0,
+                'cap': 0,
+                'airborne_hold': 0,
+                'landed_hold': 0,
+                'disarmed': 0,
+            }
+            scaling_differences = {
+                'near_0_3': 0.0,
+                'near_0_6': 0.0,
+                'cap': 0.0,
+                'airborne_hold': 0.0,
+                'landed_hold': 0.0,
+                'disarmed': 0.0,
+            }
+            cap_uncapped_error = 0.0
+            negative_masses = []
+            positive_masses = []
+            last_valid_mass = None
+            hold_mass_errors = []
+
+            for row0, row1 in zip(obsd0, obsd1):
+                time_us = int(row0.TimeUS)
+                if time_us < analysis_start_us:
+                    continue
+                if abs(int(row1.TimeUS) - time_us) > 2000:
+                    raise NotAchievedException("OBSD axis timestamps diverged")
+                obsv_row = obsv_at(time_us)
+                if obsv_row is None:
+                    continue
+                mass_row = state_at(obma_times, obma, time_us)
+                if mass_row is None:
+                    continue
+                armed_state = state_at(arm_times, arm_states, time_us)
+                armed = bool(armed_state)
+                if mass_row.State == 2:
+                    last_valid_mass = float(mass_row.Mass)
+                    if mass_row.Mass < 0.0:
+                        negative_masses.append(float(mass_row.Mass))
+                    else:
+                        positive_masses.append(float(mass_row.Mass))
+                elif mass_row.State == 3:
+                    if last_valid_mass is not None:
+                        hold_mass_errors.append(abs(float(mass_row.Mass) - last_valid_mass))
+
+                landed = (
+                    (mass_row.State == 3 and mass_row.Stop == 2) or
+                    (first_landed_hold_us is not None and time_us >= first_landed_hold_us)
+                )
+                p0 = math.radians(float(row0.PHCD))
+                p1 = math.radians(float(row1.PHCD))
+                om0 = max(1.0e-3, min(omega_max, max(omega_min, float(row0.OM))))
+                om1 = max(1.0e-3, min(omega_max, max(omega_min, float(row1.OM))))
+                harmonic_x = float(row0.D) * math.cos(p0) + (float(row0.DD) / om0) * math.sin(p0)
+                harmonic_y = float(row1.D) * math.cos(p1) + (float(row1.DD) / om1) * math.sin(p1)
+                if not (numpy.isfinite(harmonic_x) and numpy.isfinite(harmonic_y) and
+                        numpy.isfinite(row0.FD) and numpy.isfinite(row1.FD)):
+                    raise NotAchievedException("Non-finite OBSD harmonic or fade values")
+
+                scale = gain_scale(mass_row, armed, landed)
+                expected_roll, expected_pitch = expected_correction(
+                    harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), scale)
+                if not (numpy.isfinite(obsv_row.CR) and numpy.isfinite(obsv_row.CP)):
+                    raise NotAchievedException("Non-finite OBSV correction")
+
+                transition_margin = (
+                    near_arm_transition(time_us) or
+                    (first_landed_hold_us is not None and
+                     first_landed_hold_us - 300000 <= time_us < first_landed_hold_us + 50000)
+                )
+                if not transition_margin:
+                    error = max(abs(float(obsv_row.CR) - expected_roll),
+                                abs(float(obsv_row.CP) - expected_pitch))
+                    max_harmonic_error = max(max_harmonic_error, error)
+                    if error > 5.0e-7:
+                        raise NotAchievedException(
+                            f"Harmonic correction mismatch at {time_us}us: "
+                            f"error={error:.3e} state={mass_row.State} mass={mass_row.Mass} "
+                            f"scale={scale:.4f} CR={obsv_row.CR} CP={obsv_row.CP} "
+                            f"expected=({expected_roll},{expected_pitch})")
+
+                    # The existing total getter/log value still contains DC.
+                    dc_x = float(obsv_row.PFX) - harmonic_x
+                    dc_y = float(obsv_row.PFY) - harmonic_y
+                    if max(abs(dc_x), abs(dc_y)) > 1.0e-4:
+                        dc_samples += 1
+                        total_roll, total_pitch = expected_correction(
+                            harmonic_x + dc_x, harmonic_y + dc_y,
+                            float(row0.FD), float(row1.FD), scale)
+                        total_error = max(abs(float(obsv_row.CR) - total_roll),
+                                          abs(float(obsv_row.CP) - total_pitch))
+                        max_total_force_error = max(max_total_force_error, total_error)
+
+                    base_roll, base_pitch = expected_correction(
+                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), 1.0)
+                    scale_difference = max(abs(expected_roll - base_roll),
+                                           abs(expected_pitch - base_pitch))
+                    stale_mass = (
+                        float(mass_row.Mass)
+                        if mass_row.State in (2, 3)
+                        else last_valid_mass
+                    )
+                    stale_scale = scale_from_mass(stale_mass) if stale_mass is not None else 1.0
+                    stale_roll, stale_pitch = expected_correction(
+                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), stale_scale)
+                    stale_difference = max(abs(stale_roll - base_roll),
+                                           abs(stale_pitch - base_pitch))
+
+                    if armed and mass_row.State in (0, 1):
+                        scale_samples['pre_confirm'] += 1
+                    elif armed and not landed and mass_row.State == 2 and mass_row.Mass < 0.0:
+                        scale_samples['negative'] += 1
+                    elif armed and not landed and mass_row.State == 2 and 0.15 <= mass_row.Mass < 0.45:
+                        scale_samples['near_0_3'] += 1
+                        scaling_differences['near_0_3'] = max(
+                            scaling_differences['near_0_3'], scale_difference)
+                    elif armed and not landed and mass_row.State == 2 and 0.50 < mass_row.Mass < 0.75:
+                        scale_samples['near_0_6'] += 1
+                        scaling_differences['near_0_6'] = max(
+                            scaling_differences['near_0_6'], scale_difference)
+                    elif armed and not landed and mass_row.State == 2 and 0.0 < mass_row.Mass < 0.15:
+                        scale_samples['cap'] += 1
+                        scaling_differences['cap'] = max(
+                            scaling_differences['cap'], scale_difference)
+                        uncapped_scale = payload_ref_mass / float(mass_row.Mass)
+                        uncapped_roll, uncapped_pitch = expected_correction(
+                            harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), uncapped_scale)
+                        cap_uncapped_error = max(
+                            cap_uncapped_error,
+                            abs(float(obsv_row.CR) - uncapped_roll),
+                            abs(float(obsv_row.CP) - uncapped_pitch))
+                    elif armed and not landed and mass_row.State == 3 and mass_row.Stop != 2:
+                        scale_samples['airborne_hold'] += 1
+                        scaling_differences['airborne_hold'] = max(
+                            scaling_differences['airborne_hold'], scale_difference)
+                    elif not armed:
+                        scale_samples['disarmed'] += 1
+                        scaling_differences['disarmed'] = max(
+                            scaling_differences['disarmed'], stale_difference)
+                    elif landed:
+                        scale_samples['landed_hold'] += 1
+                        scaling_differences['landed_hold'] = max(
+                            scaling_differences['landed_hold'], stale_difference)
+                    checked += 1
+
+            if checked == 0:
+                raise NotAchievedException("No OBSD/OBSV/OBMA triples were checked")
+            if dc_samples == 0 or max_total_force_error < 1.0e-5:
+                raise NotAchievedException(
+                    f"DC was not demonstrably excluded from correction: "
+                    f"dc_samples={dc_samples} total_error={max_total_force_error:.3e}")
+            if scale_samples['pre_confirm'] == 0:
+                raise NotAchievedException("No pre-confirmation baseline-gain samples")
+            if scale_samples['negative'] == 0 or not negative_masses:
+                raise NotAchievedException("No negative-M3-mass samples")
+            if scale_samples['near_0_3'] < 10 or scaling_differences['near_0_3'] < 1.0e-6:
+                raise NotAchievedException(
+                    f"Insufficient 0.3 kg normalization evidence: "
+                    f"samples={scale_samples['near_0_3']} diff={scaling_differences['near_0_3']:.3e}")
+            if scale_samples['near_0_6'] < 10 or scaling_differences['near_0_6'] < 1.0e-5:
+                raise NotAchievedException(
+                    f"Insufficient 0.6 kg normalization evidence: "
+                    f"samples={scale_samples['near_0_6']} diff={scaling_differences['near_0_6']:.3e}")
+            if scale_samples['cap'] < 10 or scaling_differences['cap'] < 1.0e-6:
+                raise NotAchievedException(
+                    f"Insufficient gain-cap evidence: "
+                    f"samples={scale_samples['cap']} diff={scaling_differences['cap']:.3e}")
+            if cap_uncapped_error < 1.0e-5:
+                raise NotAchievedException(
+                    f"Gain cap did not reject uncapped scaling: error={cap_uncapped_error:.3e}")
+            if scale_samples['airborne_hold'] < 10 or scaling_differences['airborne_hold'] < 1.0e-6:
+                raise NotAchievedException(
+                    f"Insufficient airborne HOLD retention evidence: "
+                    f"samples={scale_samples['airborne_hold']} "
+                    f"diff={scaling_differences['airborne_hold']:.3e}")
+            if hold_mass_errors and max(hold_mass_errors) > 2.0e-6:
+                raise NotAchievedException(
+                    f"HOLD changed the confirmed M3 mass: max error={max(hold_mass_errors):.3e}")
+            if scale_samples['landed_hold'] == 0 or scaling_differences['landed_hold'] < 1.0e-6:
+                raise NotAchievedException(
+                    f"Landed samples did not revert to base gain: "
+                    f"samples={scale_samples['landed_hold']} "
+                    f"diff={scaling_differences['landed_hold']:.3e}")
+            if scale_samples['disarmed'] == 0 or scaling_differences['disarmed'] < 1.0e-6:
+                raise NotAchievedException(
+                    f"Disarmed samples did not revert to base gain: "
+                    f"samples={scale_samples['disarmed']} diff={scaling_differences['disarmed']:.3e}")
+
+            positive_masses = numpy.asarray(positive_masses)
+            near_0_3 = positive_masses[(positive_masses >= 0.15) & (positive_masses < 0.45)]
+            near_0_6 = positive_masses[(positive_masses > 0.50) & (positive_masses < 0.75)]
+            below_cap = positive_masses[positive_masses < 0.15]
+            if not len(near_0_3) or not len(near_0_6) or not len(below_cap):
+                raise NotAchievedException(
+                    f"Missing positive mass regimes: 0.3={len(near_0_3)} "
+                    f"0.6={len(near_0_6)} cap={len(below_cap)}")
+            self.progress(
+                "PASS: mass normalization checked=%u pre=%u neg=%u "
+                "m0.3=%.3f(n=%u) m0.6=%.3f(n=%u) cap=%.3f(n=%u) "
+                "hold=%u landed=%u disarmed=%u dc=%u max_err=%.2e total_err=%.2e cap_err=%.2e" %
+                (checked, scale_samples['pre_confirm'], scale_samples['negative'],
+                 float(numpy.median(near_0_3)), len(near_0_3),
+                 float(numpy.median(near_0_6)), len(near_0_6),
+                 float(numpy.median(below_cap)), len(below_cap),
+                 scale_samples['airborne_hold'], scale_samples['landed_hold'],
+                 scale_samples['disarmed'], dc_samples, max_harmonic_error,
+                 max_total_force_error, cap_uncapped_error))
+        finally:
+            self.context_pop()
+
     def TestObserverAuxSwitches(self):
         '''Test OBSERVER RC aux switches: USER_FUNC1(47) control ON/OFF, USER_FUNC2(48) EKF reset'''
         self.context_push()
@@ -20462,6 +20845,7 @@ class AutoTestCopterTestsObserver(AutoTestCopter):
             self.TestObserverPayloadMassHover,
             self.TestObserverEKFOperation,
             self.TestObserverAuxSwitches,
+            self.TestObserverMassGainNormalization,
         ]
 
 
