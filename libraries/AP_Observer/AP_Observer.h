@@ -204,12 +204,14 @@ private:
     void ekf_init();
     void ekf_update(const Vector3f& y_output, float dt);
     void ekf_update_axis(uint8_t axis, float measurement, float dt);
+    Vector3f get_phase_advanced_harmonic_force() const;
+    float get_payload_mass_gain_scale(bool armed, bool landed) const;
 
     // 既存の関数
-    Quaternion calculate_correction_from_force(const Vector3f& force) const;
-    Vector3f calculate_correction_euler_from_force(const Vector3f& force) const;
+    Quaternion calculate_correction_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const;
+    Vector3f calculate_correction_euler_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const;
 
-    // M3 passive payload-mass log (logger-only, no control feedback)
+    // M3 raw per-update payload-mass log (logger-only)
     void Write_Payload_Mass_Log();
 
     enum class PayloadMassState : uint8_t {
@@ -284,7 +286,12 @@ private:
     static constexpr float    g                     = 9.7985f;
     static constexpr float    THRUST_SCALE          = 6.3157f;
     static constexpr float    THRUST_OFFSET         = -0.9995f;
-    static constexpr float    UAV_mass              = 1.4f;
+    static constexpr float    UAV_mass              = 1.658f;
+    // Effective gain = OBS_CORR_GAIN * PAYLOAD_REF_MASS_KG / mhat, capped at
+    // twice base gain below PAYLOAD_MIN_MASS_KG.
+    static constexpr float    PAYLOAD_REF_MASS_KG   = 0.300f;
+    static constexpr float    PAYLOAD_MIN_MASS_KG   = 0.150f;
+    static constexpr float    PAYLOAD_GAIN_SCALE_MAX = PAYLOAD_REF_MASS_KG / PAYLOAD_MIN_MASS_KG;
 
     static constexpr float    EKF_INIT_COVARIANCE   = 10.0f;
 

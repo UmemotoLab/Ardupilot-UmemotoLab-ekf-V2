@@ -499,53 +499,60 @@ void AP_Observer::update(bool armed, bool landed)
     // EKFによる調和外力へ軸別位相進みを適用
     current_filtered_force = get_phase_advanced_force();
 
+    // Update M3 before applying the correction so disarm/land transitions
+    // cannot use the previous cycle's confirmed payload mass.
+    update_payload_mass_estimator(armed, landed, now_ms);
+
     if (!_control_enabled) {
         // When control is disabled, output identity correction (no attitude change)
         current_correction_quat = Quaternion(1, 0, 0, 0);
         current_correction_euler = Vector3f(0, 0, 0);
     } else {
-        current_correction_quat = calculate_correction_from_force(current_filtered_force);
-        current_correction_euler = calculate_correction_euler_from_force(current_filtered_force);
+        const Vector3f harmonic_force = get_phase_advanced_harmonic_force();
+        const float mass_gain_scale = get_payload_mass_gain_scale(armed, landed);
+        current_correction_quat = calculate_correction_from_force(harmonic_force, mass_gain_scale);
+        current_correction_euler = calculate_correction_euler_from_force(harmonic_force, mass_gain_scale);
     }
     last_update_ms = get_current_time_ms();
-
-    // Acquisition and steady-state checks are diagnostic-only.  The estimator
-    // has no output path back to attitude or motor control.
-    update_payload_mass_estimator(armed, landed, get_current_time_ms());
 
     // ログをSDカードに記録（毎回記録）
     Write_Observer_Log();
 
 }
 
-Quaternion AP_Observer::calculate_correction_from_force(const Vector3f& force) const
+Quaternion AP_Observer::calculate_correction_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const
 {
-    // FORCE_THRESHOLD によるマイルストーン足切りは完全に削除
-
-    float correction_gain = _correction_gain.get();
-    float roll  =  force.y * correction_gain * _fade_gain[1] / UAV_mass;
-    float pitch = -force.x * correction_gain * _fade_gain[0] / UAV_mass;
-
-    float max_angle = _max_correction_angle.get();
-    roll = constrain_value(roll, -max_angle, max_angle);
-    pitch = constrain_value(pitch, -max_angle, max_angle);
-
+    const Vector3f euler = calculate_correction_euler_from_force(harmonic_force, mass_gain_scale);
     Quaternion q;
-    q.from_euler(roll, pitch, 0.0f);
+    q.from_euler(euler.x, euler.y, 0.0f);
     q.normalize();
     return q;
 }
 
 // オイラー角形式で補正値を計算（ヨー角は常に0）
-Vector3f AP_Observer::calculate_correction_euler_from_force(const Vector3f& force) const
+Vector3f AP_Observer::calculate_correction_euler_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const
 {
-    // FORCE_THRESHOLD によるマイルストーン足切りは完全に削除
-
     float correction_gain = _correction_gain.get();
-    float roll  =  force.y * correction_gain * _fade_gain[1] / UAV_mass;
-    float pitch = -force.x * correction_gain * _fade_gain[0] / UAV_mass;
+    if (!isfinite(correction_gain) || !isfinite(mass_gain_scale)) {
+        correction_gain = 0.0f;
+    } else {
+        correction_gain *= mass_gain_scale;
+        if (!isfinite(correction_gain)) {
+            correction_gain = 0.0f;
+        }
+    }
+
+    const float force_y = isfinite(harmonic_force.y) ? harmonic_force.y : 0.0f;
+    const float force_x = isfinite(harmonic_force.x) ? harmonic_force.x : 0.0f;
+    const float fade_roll = isfinite(_fade_gain[1]) ? _fade_gain[1] : 0.0f;
+    const float fade_pitch = isfinite(_fade_gain[0]) ? _fade_gain[0] : 0.0f;
+    float roll  =  force_y * correction_gain * fade_roll / UAV_mass;
+    float pitch = -force_x * correction_gain * fade_pitch / UAV_mass;
 
     float max_angle = _max_correction_angle.get();
+    if (!isfinite(max_angle)) {
+        max_angle = 0.0f;
+    }
     roll = constrain_value(roll, -max_angle, max_angle);
     pitch = constrain_value(pitch, -max_angle, max_angle);
 
@@ -568,34 +575,52 @@ Vector3f AP_Observer::get_dc_offset() const
     return Vector3f(ekf_state[0][2], ekf_state[1][2], ekf_state[2][2]);
 }
 
+Vector3f AP_Observer::get_phase_advanced_harmonic_force() const
+{
+    if (!ekf_initialized) {
+        return Vector3f();
+    }
+    Vector3f harmonic;
+    for (uint8_t axis = 0; axis < EKF_NUM_AXES; axis++) {
+        const float* state = ekf_state[axis];
+        const float omega = MAX(1.0e-3f, constrain_value(state[3], _ekf_omega_min.get(), _ekf_omega_max.get()));
+        const float phase = get_axis_phase_command_rad(axis);
+        harmonic[axis] = state[0] * cosf(phase) + (state[1] / omega) * sinf(phase);
+    }
+    return harmonic;
+}
+
 Vector3f AP_Observer::get_phase_advanced_force() const
 {
     if (!ekf_initialized) {
         return _payload_filtered;  // 初期化前は通常の外力を返す
     }
-    Vector3f phase_advanced;
+    Vector3f phase_advanced = get_phase_advanced_harmonic_force();
     for (uint8_t axis = 0; axis < EKF_NUM_AXES; axis++) {
-        const float* state = ekf_state[axis];
-        const float omega = MAX(1.0e-3f, constrain_value(state[3], _ekf_omega_min.get(), _ekf_omega_max.get()));
-        const float d = state[0];
-        const float d_dot = state[1];
-        const float c = state[2];
-        const float phase = get_axis_phase_command_rad(axis);
-        const float phase_cos = cosf(phase);
-        const float phase_sin = sinf(phase);
-        const float d_phase = d * phase_cos + (d_dot / omega) * phase_sin;
-        const float force = d_phase + c;
-
-        if (axis == 0) {
-            phase_advanced.x = force;
-        } else if (axis == 1) {
-            phase_advanced.y = force;
-        } else {
-            phase_advanced.z = force;
-        }
+        phase_advanced[axis] += ekf_state[axis][2];
     }
-
     return phase_advanced;
+}
+
+float AP_Observer::get_payload_mass_gain_scale(bool armed, bool landed) const
+{
+    if (!armed || landed) {
+        return 1.0f;
+    }
+    const bool confirmed = payload_state == PayloadMassState::VALID ||
+                           (payload_state == PayloadMassState::HOLD && payload_last_confirm_us != 0);
+    if (!confirmed) {
+        return 1.0f;
+    }
+    const float mass_kg = payload_mass_kg;
+    if (!isfinite(mass_kg) || !(mass_kg > 0.0f)) {
+        return 1.0f;
+    }
+    const float scale = PAYLOAD_REF_MASS_KG / mass_kg;
+    if (!isfinite(scale)) {
+        return PAYLOAD_GAIN_SCALE_MAX;
+    }
+    return MIN(scale, PAYLOAD_GAIN_SCALE_MAX);
 }
 
 float AP_Observer::get_axis_estimated_amplitude(uint8_t axis) const
@@ -937,7 +962,8 @@ void AP_Observer::Write_Observer_Log()
 #endif
 }
 
-// M3 passive per-update raw payload-mass log (logger-only, no control feedback).
+// M3 raw per-update payload-mass log (logger-only).  The automatic M3
+// estimate feeds payload-mass gain normalization in update().
 // Inputs mirror RCOU/BAT semantics: final PWM-equivalent outputs via
 // hal.rcout->read on the unique physical channels for Motor1..Motor4 (resolved
 // via SRV_Channels masks, never SRV_Channels::get_output_pwm(Function)), and
