@@ -10412,6 +10412,96 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         finally:
             self.context_pop()
 
+    def TestObserverEscTelemetry(self):
+        '''Test AP_Observer OBER ESC RPM and per-channel validity logging'''
+        self.context_push()
+        try:
+            import numpy
+
+            self.set_parameters({
+                'LOG_DISARMED': 1,
+                'SIM_ESC_TELEM': 1,
+                'SIM_ESC_ARM_RPM': 700,
+                # On the main firmware, SIM_CAN_SRV_MSK masks simulated ESCs.
+                # Leave only motor 1 reporting so V2..V4 prove per-channel validity.
+                'SIM_CAN_SRV_MSK': 0b1110,
+            })
+            self.disarm_vehicle()
+            self.reboot_sitl()
+
+            # AP_ESC_Telem_SITL starts providing data after six seconds.
+            self.delay_sim_time(8, reason="start simulated ESC telemetry")
+            disarmed_start_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(2, reason="collect disarmed OBER rows")
+            disarmed_end_us = int(self.get_sim_time() * 1.0e6)
+
+            self.arm_vehicle()
+            self.delay_sim_time(0.5, reason="let simulated ESC RPM slew")
+            armed_start_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(2, reason="collect armed OBER rows")
+            armed_end_us = int(self.get_sim_time() * 1.0e6)
+
+            self.disarm_vehicle()
+            self.delay_sim_time(0.5, reason="flush final OBER rows")
+
+            mlog = self.dfreader_for_current_onboard_log()
+            rows = []
+            fields_found = set()
+            while True:
+                m = mlog.recv_match(type='OBER', blocking=False)
+                if m is None:
+                    break
+                rows.append(m)
+                fields_found.update(m.get_fieldnames())
+
+            expected_fields = {
+                'TimeUS',
+                'RPM1', 'RPM2', 'RPM3', 'RPM4',
+                'V1', 'V2', 'V3', 'V4',
+            }
+            missing = expected_fields - fields_found
+            if missing:
+                raise NotAchievedException(f"Missing OBER fields: {missing}")
+
+            disarmed_rows = [
+                row for row in rows
+                if disarmed_start_us < row.TimeUS < disarmed_end_us
+            ]
+            armed_rows = [
+                row for row in rows
+                if armed_start_us < row.TimeUS < armed_end_us
+            ]
+            self.progress(
+                f"Found {len(rows)} OBER rows "
+                f"({len(disarmed_rows)} disarmed, {len(armed_rows)} armed)"
+            )
+
+            if len(disarmed_rows) < 10 or len(armed_rows) < 10:
+                raise NotAchievedException(
+                    f"Too few OBER rows at 10 Hz: "
+                    f"disarmed={len(disarmed_rows)} armed={len(armed_rows)}"
+                )
+
+            for row in disarmed_rows + armed_rows:
+                if (row.V1, row.V2, row.V3, row.V4) != (1, 0, 0, 0):
+                    raise NotAchievedException(
+                        "Unexpected OBER validity: "
+                        f"V1={row.V1} V2={row.V2} V3={row.V3} V4={row.V4}"
+                    )
+                if not numpy.isfinite(row.RPM1):
+                    raise NotAchievedException(f"Non-finite valid OBER RPM1: {row.RPM1}")
+
+            armed_rpm = float(numpy.median([row.RPM1 for row in armed_rows]))
+            self.progress(f"Armed OBER RPM1 median: {armed_rpm:.1f}")
+            if armed_rpm < 650 or armed_rpm > 750:
+                raise NotAchievedException(
+                    f"Armed OBER RPM1 median out of range: {armed_rpm:.1f}"
+                )
+
+            self.progress("PASS: OBSERVER ESC TELEMETRY TEST PASSED")
+        finally:
+            self.context_pop()
+
     def TestObserverPayloadMassHover(self):
         '''Test threshold-free automatic M3 payload-mass acquisition, hold and resume'''
         self.context_push()
@@ -20842,6 +20932,7 @@ class AutoTestCopterTestsObserver(AutoTestCopter):
         return [
             self.TestObserverParameters,
             self.TestObserverLogging,
+            self.TestObserverEscTelemetry,
             self.TestObserverPayloadMassHover,
             self.TestObserverEKFOperation,
             self.TestObserverAuxSwitches,
