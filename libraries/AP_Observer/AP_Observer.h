@@ -120,6 +120,8 @@ private:
     AP_Float _out_fade_in_t;
     AP_Float _out_fade_out_t;
     AP_Int8  _ekf_w_freeze;       // 1=freeze omega at initial value, 0=normal EKF update
+    AP_Float _esc_thrust_coefficient; // N per (RPM^2)
+    AP_Int8  _mass_enable;
     // -------------------------------------------------------------
 
     // #ifdef AP_OBSERVER_REPLAY_TEST

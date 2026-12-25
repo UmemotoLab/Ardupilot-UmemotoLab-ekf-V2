@@ -137,6 +137,20 @@ const AP_Param::GroupInfo AP_Observer::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("W_FREEZE", 30, AP_Observer, _ekf_w_freeze, 0),
 
+    // @Param: ESC_THR_K
+    // @DisplayName: ESC Thrust Coefficient
+    // @Description: Common passive thrust coefficient for all four motors in N/RPM^2; 0 disables the estimate
+    // @Range: 0.0 1000000.0
+    // @User: Advanced
+    AP_GROUPINFO("ESC_THR_K", 40, AP_Observer, _esc_thrust_coefficient, 0.0f),
+
+    // @Param: MASS_EN
+    // @DisplayName: Enable M3 Mass Estimation
+    // @Description: Enable estimating payload mass and using it to scale the Observer correction gain
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Advanced
+    AP_GROUPINFO("MASS_EN", 41, AP_Observer, _mass_enable, 1),
+
     AP_GROUPEND
 };
 
@@ -144,6 +158,8 @@ void AP_Observer::init()
 {
     // パラメータのデフォルト値設定
     AP_Param::setup_object_defaults(this, var_info);
+    // Preserve the stored experiment setting across Observer initialisation.
+    _mass_enable.load();
 
     // フィルタ初期化
     float sample_freq = 100.0f; // サンプリング周波数 [Hz]
@@ -503,7 +519,12 @@ void AP_Observer::update(bool armed, bool landed)
 
     // Update M3 before applying the correction so disarm/land transitions
     // cannot use the previous cycle's confirmed payload mass.
-    update_payload_mass_estimator(armed, landed, now_ms);
+    const bool mass_enabled = _mass_enable.get() != 0;
+    if (!mass_enabled) {
+        reset_payload_mass_estimator(PayloadStopReason::DISARMED);
+    } else {
+        update_payload_mass_estimator(armed, landed, now_ms);
+    }
 
     if (!_control_enabled) {
         // When control is disabled, output identity correction (no attitude change)
@@ -606,6 +627,9 @@ Vector3f AP_Observer::get_phase_advanced_force() const
 
 float AP_Observer::get_payload_mass_gain_scale(bool armed, bool landed) const
 {
+    if (_mass_enable.get() == 0) {
+        return 1.0f;
+    }
     if (!armed || landed) {
         return 1.0f;
     }
@@ -976,8 +1000,8 @@ void AP_Observer::Write_Observer_Log()
 //   m = 0.37976916525795956 * (((mean(M1..M4) - 1000) / 1000) * V) - 3.102909296984804
 // The Mass field itself uses neutral log metadata (no kg unit in the logger);
 // kg is the offline-spec unit documented here, not a logger unit extension.
-// Missing/ambiguous inputs or nonpositive/nonfinite V retain the row with NaN
-// Mass and log the available inputs. Signed extrapolation is preserved
+// Disabled mass estimation or invalid inputs retain the row with NaN Mass
+// and log the available inputs. Signed extrapolation is preserved
 // (including low outputs); no filtering, window, gating, or state/control
 // feedback.
 void AP_Observer::Write_Payload_Mass_Log()
@@ -994,7 +1018,7 @@ void AP_Observer::Write_Payload_Mass_Log()
     const bool volt_ok = get_payload_battery_voltage(volt, AP_HAL::millis(), 0);
 
     double mass = AP_Logger::quiet_nan();
-    if (motors_ok && volt_ok) {
+    if (_mass_enable.get() != 0 && motors_ok && volt_ok) {
         const double mean = (static_cast<double>(pwm[0]) + static_cast<double>(pwm[1]) +
                              static_cast<double>(pwm[2]) + static_cast<double>(pwm[3])) * 0.25;
         const double r = (mean - 1000.0) / 1000.0;
@@ -1013,7 +1037,9 @@ void AP_Observer::Write_Payload_Mass_Log()
 // Diagnostic ESC telemetry log (logger-only, 10 Hz).  Motor functions 1-4
 // resolve to their configured SRV channels, so FMU OUT1-4 / SERVO9-12 use
 // AP_ESC_Telem channels 8-11 on hardware while SITL uses its default 0-3
-// motor mapping.  V1..V4 explicitly record get_rpm() validity.
+// motor mapping.  V1..V4 record get_rpm() validity.  ThrN is the sum of
+// four valid motor RPM^2 values times ESC_THR_K, and TV reports whether
+// the mappings, RPM values, coefficient and total are valid.
 void AP_Observer::Write_Observer_ESC_Log()
 {
 #if HAL_LOGGING_ENABLED && HAL_WITH_ESC_TELEM
@@ -1031,22 +1057,62 @@ void AP_Observer::Write_Observer_ESC_Log()
     const float invalid_rpm = AP_Logger::quiet_nanf();
     float rpm[4] = {invalid_rpm, invalid_rpm, invalid_rpm, invalid_rpm};
     uint8_t valid[4] = {};
+    bool estimate_valid = true;
+    uint32_t motor_channel_mask = 0;
+    double rpm_squared_sum = 0.0;
 
     for (uint8_t i = 0; i < 4; i++) {
-        uint8_t channel;
         const auto function = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
-        if (!SRV_Channels::find_channel(function, channel)) {
+        const uint32_t channel_mask = SRV_Channels::get_output_channel_mask(function);
+        uint8_t channel = 0;
+        const bool have_channel = SRV_Channels::find_channel(function, channel);
+        const bool unique_channel =
+            have_channel &&
+            channel_mask != 0 &&
+            (channel_mask & (channel_mask - 1U)) == 0U &&
+            (motor_channel_mask & channel_mask) == 0U &&
+            (1U << channel) == channel_mask;
+        if (!unique_channel) {
+            estimate_valid = false;
+        } else {
+            motor_channel_mask |= channel_mask;
+        }
+        if (!have_channel) {
             continue;
         }
-        valid[i] = AP::esc_telem().get_rpm(channel, rpm[i]) ? 1 : 0;
+        if (!AP::esc_telem().get_rpm(channel, rpm[i])) {
+            estimate_valid = false;
+            continue;
+        }
+        valid[i] = 1;
+        if (!isfinite(rpm[i]) || rpm[i] < 0.0f) {
+            estimate_valid = false;
+            continue;
+        }
+        rpm_squared_sum += static_cast<double>(rpm[i]) * static_cast<double>(rpm[i]);
     }
 
-    logger->Write("OBER", "TimeUS,RPM1,RPM2,RPM3,RPM4,V1,V2,V3,V4",
-                  "sqqqq----", "F0000----",
-                  "QffffBBBB",
+    float thrust_total = AP_Logger::quiet_nanf();
+    const float coefficient = _esc_thrust_coefficient.get();
+    if (!estimate_valid || !isfinite(coefficient) || coefficient <= 0.0f) {
+        estimate_valid = false;
+    } else {
+        const float total = static_cast<float>(rpm_squared_sum * static_cast<double>(coefficient));
+        if (isfinite(total)) {
+            thrust_total = total;
+        } else {
+            estimate_valid = false;
+        }
+    }
+
+    logger->Write("OBER", "TimeUS,RPM1,RPM2,RPM3,RPM4,V1,V2,V3,V4,ThrN,TV",
+                  "sqqqq------", "F0000----F-",
+                  "QffffBBBBfB",
                   AP_HAL::micros64(),
                   rpm[0], rpm[1], rpm[2], rpm[3],
-                  valid[0], valid[1], valid[2], valid[3]);
+                  valid[0], valid[1], valid[2], valid[3],
+                  thrust_total,
+                  (uint8_t)(estimate_valid ? 1 : 0));
 #endif
 }
 
