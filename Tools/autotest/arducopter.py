@@ -10422,12 +10422,14 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 'LOG_DISARMED': 1,
                 'SIM_ESC_TELEM': 1,
                 'SIM_ESC_ARM_RPM': 700,
-                # On the main firmware, SIM_CAN_SRV_MSK masks simulated ESCs.
-                # Leave only motor 1 reporting so V2..V4 prove per-channel validity.
-                'SIM_CAN_SRV_MSK': 0b1110,
+                'SIM_CAN_SRV_MSK': 0,
             })
             self.disarm_vehicle()
             self.reboot_sitl()
+
+            if abs(float(self.get_parameter('OBS_ESC_THR_K'))) > 0.001:
+                raise NotAchievedException("OBS_ESC_THR_K default is not zero")
+            self.set_parameters({'OBS_ESC_THR_K': 0.5})
 
             # AP_ESC_Telem_SITL starts providing data after six seconds.
             self.delay_sim_time(8, reason="start simulated ESC telemetry")
@@ -10442,6 +10444,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             armed_end_us = int(self.get_sim_time() * 1.0e6)
 
             self.disarm_vehicle()
+            self.set_parameters({'SIM_CAN_SRV_MSK': 0b1110})
+            self.delay_sim_time(1.5, reason="let masked ESC RPM expire")
+            missing_start_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(2, reason="collect missing-RPM OBER rows")
+            missing_end_us = int(self.get_sim_time() * 1.0e6)
             self.delay_sim_time(0.5, reason="flush final OBER rows")
 
             mlog = self.dfreader_for_current_onboard_log()
@@ -10458,6 +10465,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 'TimeUS',
                 'RPM1', 'RPM2', 'RPM3', 'RPM4',
                 'V1', 'V2', 'V3', 'V4',
+                'ThrN', 'TV',
             }
             missing = expected_fields - fields_found
             if missing:
@@ -10471,25 +10479,60 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 row for row in rows
                 if armed_start_us < row.TimeUS < armed_end_us
             ]
+            missing_rows = [
+                row for row in rows
+                if missing_start_us < row.TimeUS < missing_end_us
+            ]
             self.progress(
                 f"Found {len(rows)} OBER rows "
-                f"({len(disarmed_rows)} disarmed, {len(armed_rows)} armed)"
+                f"({len(disarmed_rows)} disarmed, {len(armed_rows)} armed, "
+                f"{len(missing_rows)} missing RPM)"
             )
 
-            if len(disarmed_rows) < 10 or len(armed_rows) < 10:
+            if len(disarmed_rows) < 10 or len(armed_rows) < 10 or len(missing_rows) < 10:
                 raise NotAchievedException(
                     f"Too few OBER rows at 10 Hz: "
-                    f"disarmed={len(disarmed_rows)} armed={len(armed_rows)}"
+                    f"disarmed={len(disarmed_rows)} armed={len(armed_rows)} "
+                    f"missing={len(missing_rows)}"
                 )
 
+            coefficient = float(self.get_parameter('OBS_ESC_THR_K'))
             for row in disarmed_rows + armed_rows:
-                if (row.V1, row.V2, row.V3, row.V4) != (1, 0, 0, 0):
+                if (row.V1, row.V2, row.V3, row.V4) != (1, 1, 1, 1):
                     raise NotAchievedException(
                         "Unexpected OBER validity: "
                         f"V1={row.V1} V2={row.V2} V3={row.V3} V4={row.V4}"
                     )
-                if not numpy.isfinite(row.RPM1):
-                    raise NotAchievedException(f"Non-finite valid OBER RPM1: {row.RPM1}")
+                for rpm in (row.RPM1, row.RPM2, row.RPM3, row.RPM4):
+                    if not numpy.isfinite(rpm) or rpm < 0:
+                        raise NotAchievedException(f"Invalid OBER RPM: {rpm}")
+                if row.TV != 1:
+                    raise NotAchievedException(f"Complete estimate must be valid: {row.TV}")
+                if not numpy.isfinite(row.ThrN):
+                    raise NotAchievedException(f"Invalid OBER thrust total: {row.ThrN}")
+                expected_total = sum(float(rpm) * float(rpm) for rpm in
+                                     (row.RPM1, row.RPM2, row.RPM3, row.RPM4))
+                expected_total = numpy.float32(expected_total * coefficient)
+                if not numpy.isclose(row.ThrN, expected_total, rtol=1e-6, atol=1e-3):
+                    raise NotAchievedException(
+                        f"OBER thrust total mismatch: {row.ThrN} != {expected_total}"
+                    )
+
+            for row in missing_rows:
+                if (row.V1, row.V2, row.V3, row.V4) != (1, 0, 0, 0):
+                    raise NotAchievedException(
+                        "Unexpected missing-RPM validity: "
+                        f"V1={row.V1} V2={row.V2} V3={row.V3} V4={row.V4}"
+                    )
+                if not numpy.isfinite(row.RPM1) or row.RPM1 < 0:
+                    raise NotAchievedException(f"Invalid OBER RPM1: {row.RPM1}")
+                for rpm in (row.RPM2, row.RPM3, row.RPM4):
+                    if not numpy.isnan(rpm):
+                        raise NotAchievedException(f"Missing ESC RPM must be NaN: {rpm}")
+                if row.TV != 0:
+                    raise NotAchievedException(f"Missing-RPM estimate must be invalid: {row.TV}")
+                if not numpy.isnan(row.ThrN):
+                    raise NotAchievedException(f"Missing-RPM thrust total must be NaN: {row.ThrN}")
 
             armed_rpm = float(numpy.median([row.RPM1 for row in armed_rows]))
             self.progress(f"Armed OBER RPM1 median: {armed_rpm:.1f}")
