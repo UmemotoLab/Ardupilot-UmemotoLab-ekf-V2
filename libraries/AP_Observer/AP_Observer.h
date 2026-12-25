@@ -213,6 +213,7 @@ private:
 
     // M3 raw per-update payload-mass log (logger-only)
     void Write_Payload_Mass_Log();
+    void Write_Observer_ESC_Log();
 
     enum class PayloadMassState : uint8_t {
         UNINITIALIZED = 0,
@@ -263,6 +264,7 @@ private:
     float payload_mass_kg = 0.0f;
     float payload_mean_z_v = 0.0f;
     float payload_stddev_v = 0.0f;
+    uint32_t observer_esc_log_last_ms = 0;
 
     void update_payload_mass_estimator(bool armed, bool landed, uint32_t now_ms);
     void reset_payload_mass_estimator(PayloadStopReason reason);

@@ -2,6 +2,7 @@
 #include "AP_Observer.h"
 #include <SRV_Channel/SRV_Channel.h>
 #include <AP_BattMonitor/AP_BattMonitor.h>
+#include <AP_ESC_Telem/AP_ESC_Telem.h>
 #include <AP_AHRS/AP_AHRS.h>
 
 extern const AP_HAL::HAL& hal;
@@ -157,6 +158,7 @@ void AP_Observer::init()
     _energy_band_proxy = Vector3f();
     filter_initialized = true;
     _control_enabled = true;
+    observer_esc_log_last_ms = 0;
 
     // EKF初期化
     ekf_init();
@@ -959,6 +961,8 @@ void AP_Observer::Write_Observer_Log()
     // Passive M3 suspended-payload log at the existing nominal 100 Hz rate.
     // Logger-only: no state or control feedback.
     Write_Payload_Mass_Log();
+
+    Write_Observer_ESC_Log();
 #endif
 }
 
@@ -1006,7 +1010,45 @@ void AP_Observer::Write_Payload_Mass_Log()
 #endif
 }
 
+// Diagnostic ESC telemetry log (logger-only, 10 Hz).  Motor functions 1-4
+// resolve to their configured SRV channels, so FMU OUT1-4 / SERVO9-12 use
+// AP_ESC_Telem channels 8-11 on hardware while SITL uses its default 0-3
+// motor mapping.  V1..V4 explicitly record get_rpm() validity.
+void AP_Observer::Write_Observer_ESC_Log()
+{
+#if HAL_LOGGING_ENABLED && HAL_WITH_ESC_TELEM
+    AP_Logger *logger = AP_Logger::get_singleton();
+    if (logger == nullptr) {
+        return;
+    }
 
+    const uint32_t now_ms = AP_HAL::millis();
+    if (now_ms - observer_esc_log_last_ms < 100U) {
+        return;
+    }
+    observer_esc_log_last_ms = now_ms;
+
+    const float invalid_rpm = AP_Logger::quiet_nanf();
+    float rpm[4] = {invalid_rpm, invalid_rpm, invalid_rpm, invalid_rpm};
+    uint8_t valid[4] = {};
+
+    for (uint8_t i = 0; i < 4; i++) {
+        uint8_t channel;
+        const auto function = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
+        if (!SRV_Channels::find_channel(function, channel)) {
+            continue;
+        }
+        valid[i] = AP::esc_telem().get_rpm(channel, rpm[i]) ? 1 : 0;
+    }
+
+    logger->Write("OBER", "TimeUS,RPM1,RPM2,RPM3,RPM4,V1,V2,V3,V4",
+                  "sqqqq----", "F0000----",
+                  "QffffBBBB",
+                  AP_HAL::micros64(),
+                  rpm[0], rpm[1], rpm[2], rpm[3],
+                  valid[0], valid[1], valid[2], valid[3]);
+#endif
+}
 
 #ifdef AP_OBSERVER_REPLAY_TEST
 void AP_Observer::force_frequency_estimation_update(const Vector3f& payload)

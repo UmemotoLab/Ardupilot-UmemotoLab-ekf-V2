@@ -20,6 +20,7 @@ def build(bld):
             'AP_InertialSensor',
             'RC_Channel',
             'AP_Logger',
+            'AP_ESC_Telem',
         ],
         cxxflags=['-Wno-unused-parameter', '-DAP_OBSERVER_REPLAY_TEST=1']
     )
