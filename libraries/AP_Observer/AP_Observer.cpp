@@ -154,13 +154,13 @@ const AP_Param::GroupInfo AP_Observer::var_info[] = {
     AP_GROUPEND
 };
 
+AP_Observer::AP_Observer()
+{
+    AP_Param::setup_object_defaults(this, var_info);
+}
+
 void AP_Observer::init()
 {
-    // パラメータのデフォルト値設定
-    AP_Param::setup_object_defaults(this, var_info);
-    // Preserve the stored experiment setting across Observer initialisation.
-    _mass_enable.load();
-
     // フィルタ初期化
     float sample_freq = 100.0f; // サンプリング周波数 [Hz]
     _energy_bandpass_fast.set_cutoff_frequency(sample_freq, 0.80f);

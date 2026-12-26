@@ -13,6 +13,8 @@
 class AP_Observer
 {
 public:
+    AP_Observer();
+
     void init();
     void update(bool armed, bool landed);
 
