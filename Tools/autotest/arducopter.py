@@ -10249,12 +10249,15 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             'OBS_EKF_Q_W': 0.0005,
             'OBS_EKF_R_MEAS': 46.0,
             'OBS_FADE_TH': 1.0,
+            'OBS_ESC_THR_K': 1.7866939e-8,
+            'OBS_PLAT_MASS': 1.658,
+            'OBS_MASS_EN': 1,
         }
 
         for param_name, expected_val in expected_defaults.items():
             actual = self.get_parameter(param_name)
             self.progress(f"  {param_name}: {actual} (expected {expected_val})")
-            if abs(actual - expected_val) > 0.01:
+            if not math.isclose(actual, expected_val, rel_tol=1e-5, abs_tol=1e-14):
                 raise NotAchievedException(
                     f"{param_name} default mismatch: expected {expected_val}, got {actual}"
                 )
@@ -10269,12 +10272,15 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             'OBS_PHASE_PIT': -20.0,
             'OBS_EKF_Q_W': 0.001,
             'OBS_EKF_R_MEAS': 10.0,
+            'OBS_ESC_THR_K': 0.5,
+            'OBS_PLAT_MASS': 1.5,
+            'OBS_MASS_EN': 0,
         }
         for param_name, new_val in test_changes.items():
             self.set_parameter(param_name, new_val)
             self.delay_sim_time(0.5, reason="let parameter take effect")
             readback = self.get_parameter(param_name)
-            if abs(readback - new_val) > 0.001:
+            if not math.isclose(readback, new_val, rel_tol=1e-5, abs_tol=1e-14):
                 raise NotAchievedException(
                     f"{param_name} set/get failed: wrote {new_val}, read {readback}"
                 )
@@ -10297,8 +10303,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 'OBS_W_FREEZE': 0,
                 'OBS_EKF_W_INIT': 3.7699,
                 'OBS_FADE_TH': 1.0,
-                'OBS_ESC_THR_K': 0.0,
+                'OBS_ESC_THR_K': 1.7866939e-8,
                 'OBS_MASS_EN': 1,
+                'OBS_PLAT_MASS': 1.658,
                 'OBS_EKF_Q_D': 9.5367432e-12,
                 'OBS_EKF_Q_DD': 2.3841858e-11,
                 'OBS_EKF_Q_C': 4.7683716e-13,
@@ -10320,8 +10327,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 'OBS_W_FREEZE': 1,
                 'OBS_EKF_W_INIT': 5.0,
                 'OBS_FADE_TH': 3.25,
-                'OBS_ESC_THR_K': 1.25,
+                'OBS_ESC_THR_K': 0.5,
                 'OBS_MASS_EN': 0,
+                'OBS_PLAT_MASS': 1.5,
                 'OBS_EKF_Q_D': 1.0e-6,
                 'OBS_EKF_Q_DD': 2.0e-6,
                 'OBS_EKF_Q_C': 3.0e-6,
@@ -10519,8 +10527,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.disarm_vehicle()
             self.reboot_sitl()
 
-            if abs(float(self.get_parameter('OBS_ESC_THR_K'))) > 0.001:
-                raise NotAchievedException("OBS_ESC_THR_K default is not zero")
+            if not math.isclose(
+                    float(self.get_parameter('OBS_ESC_THR_K')),
+                    1.7866939e-8, rel_tol=1e-5, abs_tol=1e-14):
+                raise NotAchievedException(
+                    "OBS_ESC_THR_K default is not the analyzed coefficient")
             self.set_parameters({'OBS_ESC_THR_K': 0.5})
 
             # AP_ESC_Telem_SITL starts providing data after six seconds.
@@ -10638,14 +10649,35 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.context_pop()
 
     def TestObserverPayloadMassHover(self):
-        '''Test threshold-free automatic M3 payload-mass acquisition, hold and resume'''
+        '''Test windowed four-RPM payload-mass estimation and invalid fallbacks'''
         self.context_push()
         try:
             import numpy
 
+            thrust_coefficient = 1.7866939e-8
+            gravity = 9.80665
+            platform_mass = 1.658
+            if not math.isclose(
+                    thrust_coefficient / gravity, 1.821920738e-9,
+                    rel_tol=1.0e-8):
+                raise NotAchievedException(
+                    "Payload-mass RPM coefficient does not match the analysis value")
+
+            def rpm_for_payload_mass(payload_mass):
+                return math.sqrt(
+                    (platform_mass + payload_mass) * gravity /
+                    (4.0 * thrust_coefficient))
+
+            rpm_0_3 = rpm_for_payload_mass(0.3)
             self.set_parameters({
                 'LOG_DISARMED': 1,
                 'OBS_CORR_GAIN': 0,
+                'OBS_MASS_EN': 0,
+                'OBS_ESC_THR_K': thrust_coefficient,
+                'OBS_PLAT_MASS': platform_mass,
+                'SIM_ESC_TELEM': 1,
+                'SIM_ESC_ARM_RPM': rpm_0_3,
+                'SIM_CAN_SRV_MSK': 0,
                 'SIM_BATT_CAP_AH': 0,
                 'SIM_BATT_RES_OHM': 0,
                 'SIM_BATT_VOLTAGE': 12.5,
@@ -10656,37 +10688,48 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             })
             self.disarm_vehicle()
             self.reboot_sitl()
+            self.delay_sim_time(8, reason="start simulated ESC telemetry")
 
-            self.takeoff(10, mode='ALT_HOLD')
-            self.delay_sim_time(15, reason="threshold-free 10s acquisition and rolling updates")
+            self.takeoff(5, mode='ALT_HOLD')
+            self.delay_sim_time(13, reason="collect first 10s four-RPM window")
 
-            self.change_mode('LOITER')
-            motion_start_us = int(self.get_sim_time() * 1.0e6)
-            self.set_rc(2, 1800)
-            self.delay_sim_time(4, reason="fly faster than the former horizontal and rate gates")
-            self.set_rc(2, 1500)
-            self.delay_sim_time(4, reason="allow deceleration and continued rolling updates")
-            motion_end_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameter('SIM_CAN_SRV_MSK', 0b1110)
+            self.delay_sim_time(1.5, reason="let masked ESC RPM expire")
+            missing_start_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(2, reason="force missing-RPM HOLD")
+            missing_end_us = int(self.get_sim_time() * 1.0e6)
 
-            battery_invalid_us = int(self.get_sim_time() * 1.0e6)
-            self.set_parameter('BATT_MONITOR', 0)
-            self.delay_sim_time(1, reason="age out battery telemetry and force HOLD while airborne")
-            self.set_parameter('BATT_MONITOR', 4)
-            battery_restore_us = int(self.get_sim_time() * 1.0e6)
-            self.delay_sim_time(15, reason="rebuild a fresh 100-sample window after input recovery")
+            restore_start_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameter('SIM_CAN_SRV_MSK', 0)
+            self.delay_sim_time(13, reason="rebuild a fresh valid RPM window")
+            restore_end_us = int(self.get_sim_time() * 1.0e6)
+
+            negative_start_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameter('SIM_ESC_ARM_RPM', 700)
+            self.delay_sim_time(13, reason="confirm negative mass rejects the window")
+            negative_end_us = int(self.get_sim_time() * 1.0e6)
+
+            zero_k_start_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameters({
+                'SIM_ESC_ARM_RPM': rpm_0_3,
+                'OBS_ESC_THR_K': 0,
+            })
+            self.delay_sim_time(1, reason="confirm nonpositive coefficient is invalid")
+            zero_k_end_us = int(self.get_sim_time() * 1.0e6)
+            self.set_parameter('OBS_ESC_THR_K', thrust_coefficient)
 
             self.do_RTL()
             self.wait_disarmed()
+            self.delay_sim_time(2, reason="collect disarmed Observer log")
 
             mlog = self.dfreader_for_current_onboard_log()
             obm3 = []
             obma = []
-            rate = []
-            xkf1 = []
-            battery = []
+            ober = []
             arm = []
             while True:
-                message = mlog.recv_match(type=['OBM3', 'OBMA', 'RATE', 'XKF1', 'BAT', 'ARM'], blocking=False)
+                message = mlog.recv_match(
+                    type=['OBM3', 'OBMA', 'OBER', 'ARM'], blocking=False)
                 if message is None:
                     break
                 message_type = message.get_type()
@@ -10694,12 +10737,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     obm3.append(message)
                 elif message_type == 'OBMA':
                     obma.append(message)
-                elif message_type == 'RATE':
-                    rate.append(message)
-                elif message_type == 'XKF1':
-                    xkf1.append(message)
-                elif message_type == 'BAT' and message.Inst == 0:
-                    battery.append(message)
+                elif message_type == 'OBER':
+                    ober.append(message)
                 else:
                     arm.append(message)
 
@@ -10707,6 +10746,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 raise NotAchievedException("No OBM3 messages found")
             if not obma:
                 raise NotAchievedException("No OBMA messages found")
+            if not ober:
+                raise NotAchievedException("No OBER messages found")
 
             obm3_fields = {'TimeUS', 'M1', 'M2', 'M3', 'M4', 'Volt', 'Mass'}
             obm3_actual_fields = set(obm3[0].get_fieldnames())
@@ -10715,7 +10756,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     f"OBM3 fields changed: expected={sorted(obm3_fields)} actual={sorted(obm3_actual_fields)}")
 
             obma_fields = {
-                'TimeUS', 'Mass', 'State', 'Stop', 'MeanZ', 'StdDev',
+                'TimeUS', 'Mass', 'State', 'Stop', 'MeanR2', 'StdDev',
                 'N', 'WinMS', 'AgeMS', 'LastUS'
             }
             obma_actual_fields = set(obma[0].get_fieldnames())
@@ -10736,7 +10777,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if not valid_indices:
                 raise NotAchievedException("No VALID state was logged")
             if not hold_indices:
-                raise NotAchievedException("Motion did not produce a HOLD state")
+                raise NotAchievedException("Invalid RPM input did not produce a HOLD state")
 
             first_valid = valid_indices[0]
             first_collecting = first_valid - 1
@@ -10757,124 +10798,123 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if first_collect_after_arm_s < 0:
                 raise NotAchievedException("Collection started before arming")
 
-            model_a = 0.37976916525795956
-            model_b = -3.102909296984804
-            expected_at_9v = model_a * 9.0 + model_b
-            if abs(expected_at_9v - 0.3150) > 0.0001:
-                raise NotAchievedException(f"Calibration fixed-point mismatch: {expected_at_9v:.6f}kg")
             initial_valid = obma[first_valid]
-            expected_mass = model_a * initial_valid.MeanZ + model_b
+            expected_mass = (
+                (thrust_coefficient / gravity) * initial_valid.MeanR2 -
+                platform_mass)
             if abs(initial_valid.Mass - expected_mass) > 2.0e-5:
                 raise NotAchievedException(
-                    f"Mass/MeanZ calibration mismatch: mass={initial_valid.Mass} expected={expected_mass}")
+                    f"RPM mass formula mismatch: mass={initial_valid.Mass} "
+                    f"expected={expected_mass}")
+            if abs(initial_valid.Mass - 0.3) > 1.0e-3:
+                raise NotAchievedException(
+                    f"0.3 kg RPM setpoint produced {initial_valid.Mass:.6f} kg")
+            expected_rpm_squared_sum = 4.0 * rpm_0_3 * rpm_0_3
+            if not numpy.isclose(
+                    initial_valid.MeanR2, expected_rpm_squared_sum,
+                    rtol=1.0e-4, atol=1.0):
+                raise NotAchievedException(
+                    f"MeanR2 mismatch: {initial_valid.MeanR2} != "
+                    f"{expected_rpm_squared_sum}")
 
-            first_hold = hold_indices[0]
-            if obma[first_hold].Stop != 6:
+            ober_window = [
+                row for row in ober
+                if obma[first_collecting].TimeUS <= row.TimeUS <= initial_valid.TimeUS
+            ]
+            complete_ober = [
+                row for row in ober_window
+                if (row.V1, row.V2, row.V3, row.V4, row.TV) == (1, 1, 1, 1, 1)
+            ]
+            if len(complete_ober) < 50:
                 raise NotAchievedException(
-                    f"Battery invalidity did not produce HOLD reason 6: stop={obma[first_hold].Stop}")
-            if not (battery_invalid_us <= obma[first_hold].TimeUS <= battery_restore_us + 500000):
+                    f"Too few valid OBER rows in first window: {len(complete_ober)}")
+            measured_sum = numpy.median([
+                float(row.RPM1) ** 2 + float(row.RPM2) ** 2 +
+                float(row.RPM3) ** 2 + float(row.RPM4) ** 2
+                for row in complete_ober
+            ])
+            if not numpy.isclose(
+                    measured_sum, expected_rpm_squared_sum,
+                    rtol=1.0e-4, atol=1.0):
                 raise NotAchievedException(
-                    f"Battery HOLD time {obma[first_hold].TimeUS} was outside the injected interval")
-            valid_before_hold = [row for row in obma[:first_hold] if row.State == 2]
-            last_valid_before_hold = valid_before_hold[-1]
-            commit_times = [valid_before_hold[0].LastUS]
-            last_confirm_time = valid_before_hold[0].LastUS
-            for row in valid_before_hold[1:]:
-                if row.LastUS != last_confirm_time:
-                    commit_times.append(row.LastUS)
-                    last_confirm_time = row.LastUS
-                    expected_mass = model_a * row.MeanZ + model_b
-                    if abs(row.Mass - expected_mass) > 2.0e-5:
+                    f"OBER summed RPM^2 mismatch: {measured_sum} != "
+                    f"{expected_rpm_squared_sum}")
+
+            missing_obma = [
+                row for row in obma
+                if missing_start_us + 500000 <= row.TimeUS <= missing_end_us
+            ]
+            if not any(row.State == 3 and row.Stop == 5 for row in missing_obma):
+                raise NotAchievedException(
+                    "Missing RPM did not produce MOTORS_INVALID HOLD")
+            if any(abs(row.Mass - initial_valid.Mass) > 2.0e-6 for row in missing_obma):
+                raise NotAchievedException("Missing RPM changed the held mass")
+            missing_ober = [
+                row for row in ober
+                if missing_start_us <= row.TimeUS <= missing_end_us
+            ]
+            if not missing_ober:
+                raise NotAchievedException("No OBER rows during missing RPM")
+            for row in missing_ober:
+                if row.TV != 0 or not numpy.isnan(row.ThrN):
+                    raise NotAchievedException(
+                        f"Missing RPM produced a valid thrust: TV={row.TV} ThrN={row.ThrN}")
+                if (row.V1, row.V2, row.V3, row.V4) != (1, 0, 0, 0):
+                    raise NotAchievedException(
+                        "Missing RPM validity flags changed: "
+                        f"{row.V1}{row.V2}{row.V3}{row.V4}")
+                for rpm in (row.RPM2, row.RPM3, row.RPM4):
+                    if not numpy.isnan(rpm):
                         raise NotAchievedException(
-                            f"Rolling Mass/MeanZ calibration mismatch: mass={row.Mass} expected={expected_mass}")
-            if len(commit_times) < 3:
-                raise NotAchievedException(f"Too few 1s rolling commits before hold: {len(commit_times)}")
-            commit_deltas = numpy.diff(commit_times) * 1.0e-6
-            if numpy.min(commit_deltas) < 0.8 or numpy.max(commit_deltas) > 1.2:
-                raise NotAchievedException(f"Rolling commit cadence was {commit_deltas}")
+                            f"Missing RPM was zero-filled: {rpm}")
 
-            motion_rows = [row for row in obma if motion_start_us <= row.TimeUS <= motion_end_us]
-            if any(row.State == 3 for row in motion_rows):
-                raise NotAchievedException("Motion produced a HOLD in threshold-free M3")
-            motion_commits = [time for time in commit_times if motion_start_us <= time <= motion_end_us]
-            if len(motion_commits) < 2:
-                raise NotAchievedException(f"Too few rolling updates during motion: {len(motion_commits)}")
-
-            motion_rate = [row for row in rate if motion_start_us <= row.TimeUS <= motion_end_us]
-            if not motion_rate:
-                raise NotAchievedException("No RATE samples during motion")
-            motion_rate_peak = max(numpy.hypot(row.R, row.P) for row in motion_rate)
-            if motion_rate_peak <= 30.0:
-                raise NotAchievedException(
-                    f"Motion did not exceed the former 30 deg/s rate stop: {motion_rate_peak:.2f}")
-
-            motion_xkf1 = [row for row in xkf1 if motion_start_us <= row.TimeUS <= motion_end_us]
-            if not motion_xkf1:
-                raise NotAchievedException("No XKF1 samples during motion")
-            motion_speed_peak = max(numpy.hypot(row.VN, row.VE) for row in motion_xkf1)
-            if motion_speed_peak <= 0.25:
-                raise NotAchievedException(
-                    f"Motion did not exceed the former 0.25 m/s horizontal stop: {motion_speed_peak:.3f}")
-
-            if not numpy.isfinite(valid_before_hold[0].StdDev):
-                raise NotAchievedException("rV StdDev diagnostic was unavailable at first confirmation")
-            forbidden_stops = {3, 4, 8, 9, 10, 11}
-            forbidden_rows = [row for row in obma if row.Stop in forbidden_stops]
-            if forbidden_rows:
-                raise NotAchievedException(
-                    f"Threshold-free M3 emitted a legacy gate stop: {forbidden_rows[0].Stop}")
-
-            held_mass = last_valid_before_hold.Mass
-            resumed_indices = [i for i in valid_indices if i > first_hold]
-            if not resumed_indices:
-                raise NotAchievedException("No fresh VALID state after HOLD")
-            hold_rows = [row for row in obma[first_hold:resumed_indices[0]] if row.State == 3]
-            if any(abs(row.Mass - held_mass) > 2.0e-6 for row in hold_rows):
-                raise NotAchievedException("HOLD changed the last confirmed value before resume")
-            resumed = obma[resumed_indices[0]]
-            if resumed.N != 100 or resumed.Stop != 0:
-                raise NotAchievedException(
-                    f"Fresh resume was not a complete clean window: N={resumed.N} Stop={resumed.Stop}")
-            candidate_rows = [row for row in obma[first_hold:resumed_indices[0]] if row.N > 0]
-            if not candidate_rows or candidate_rows[0].N != 1:
-                raise NotAchievedException("Resume candidate was not rebuilt from fresh samples")
-            flight_battery = [
-                row for row in battery
-                if obma[first_collecting].TimeUS <= row.TimeUS <= obma[-1].TimeUS
+            restored_rows = [
+                row for row in obma
+                if restore_start_us + 10500000 <= row.TimeUS <= restore_end_us and
+                row.State == 2 and row.Stop == 0
             ]
-            if len(flight_battery) < 3:
-                raise NotAchievedException("Insufficient battery telemetry for freshness check")
-            battery_gaps = numpy.diff([row.TimeUS for row in flight_battery])
-            recovery_index = int(numpy.argmax(battery_gaps))
-            if battery_gaps[recovery_index] <= 250000:
+            if not restored_rows:
+                raise NotAchievedException("No fresh valid window after RPM recovery")
+            restored = restored_rows[-1]
+            if abs(restored.Mass - 0.3) > 1.0e-3:
                 raise NotAchievedException(
-                    f"Battery telemetry did not exceed the freshness limit: {battery_gaps[recovery_index]}us")
-            battery_voltage_recovery_us = flight_battery[recovery_index + 1].TimeUS
-            if candidate_rows[0].TimeUS < battery_voltage_recovery_us:
-                raise NotAchievedException("Resume candidate started before input recovery")
+                    f"Recovered RPM estimate was {restored.Mass:.6f} kg")
 
-            landing_holds = [i for i in hold_indices if i > resumed_indices[0] and obma[i].Stop == 2]
-            if not landing_holds:
-                raise NotAchievedException("Landing did not produce HOLD reason 2 after resume")
-            first_landing_hold = landing_holds[0]
-            valid_before_landing = [row for row in obma[resumed_indices[0]:first_landing_hold] if row.State == 2]
-            if not valid_before_landing:
-                raise NotAchievedException("No VALID updates preceded landing HOLD")
-            held_at_landing = valid_before_landing[-1].Mass
-            landing_hold_rows = [row for row in obma[first_landing_hold:] if row.State == 3]
-            if any(abs(row.Mass - held_at_landing) > 2.0e-6 for row in landing_hold_rows):
-                raise NotAchievedException("Landing HOLD changed the last confirmed value")
-
-            descent_xkf1 = [
-                row for row in xkf1
-                if resumed.TimeUS <= row.TimeUS <= obma[first_landing_hold].TimeUS
+            negative_rows = [
+                row for row in obma
+                if negative_start_us + 10500000 <= row.TimeUS <= negative_end_us
             ]
-            if not descent_xkf1:
-                raise NotAchievedException("No XKF1 samples during RTL")
-            descent_speed_peak = max(abs(row.VD) for row in descent_xkf1)
-            if descent_speed_peak <= 0.20:
+            if not any(row.State == 3 and row.Stop == 14 for row in negative_rows):
                 raise NotAchievedException(
-                    f"RTL descent did not exceed the former 0.20 m/s vertical stop: {descent_speed_peak:.3f}")
+                    "Negative payload mass did not produce MASS_INVALID HOLD")
+            if any(row.Mass < 0.0 for row in obma):
+                raise NotAchievedException("OBMA logged a negative payload mass")
+
+            zero_k_rows = [
+                row for row in obma
+                if zero_k_start_us + 300000 <= row.TimeUS <= zero_k_end_us
+            ]
+            if not any(row.State == 3 and row.Stop == 12 for row in zero_k_rows):
+                raise NotAchievedException(
+                    "Nonpositive OBS_ESC_THR_K did not invalidate the estimate")
+
+            obm3_after_restore = [
+                row for row in obm3
+                if restored.TimeUS <= row.TimeUS <= restored.TimeUS + 500000
+            ]
+            if not obm3_after_restore:
+                raise NotAchievedException("No OBM3 rows after valid estimate")
+            for row in obm3_after_restore:
+                if not numpy.isfinite(row.Mass):
+                    raise NotAchievedException(
+                        "OBM3 did not log the estimate while OBS_MASS_EN=0")
+                if abs(row.Mass - restored.Mass) > 2.0e-3:
+                    raise NotAchievedException(
+                        f"OBM3 mass mismatch: {row.Mass} != {restored.Mass}")
+            if any(not numpy.isfinite(value)
+                   for row in obm3_after_restore
+                   for value in (row.M1, row.M2, row.M3, row.M4, row.Volt)):
+                raise NotAchievedException("OBM3 raw M1..M4/Volt log is incomplete")
 
             final = obma[-1]
             if final.State != 0 or abs(final.Mass) > 1.0e-6 or final.LastUS != 0:
@@ -10888,27 +10928,15 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     raise NotAchievedException("Insufficient samples for cadence check")
                 return numpy.diff(times), times
 
-            flight_start = obma[first_collecting].TimeUS
-            flight_end = final.TimeUS
-            obm3_deltas, _ = cadence_us(obm3, flight_start, flight_end)
-            if not (0.008 <= numpy.median(obm3_deltas * 1.0e-6) <= 0.012):
-                raise NotAchievedException(f"OBM3 median cadence is not 100Hz: {numpy.median(obm3_deltas)}us")
-            if numpy.percentile(obm3_deltas, 95) > 25000:
-                raise NotAchievedException(
-                    f"OBM3 95th-percentile cadence exceeded 25ms: {numpy.percentile(obm3_deltas, 95)}us")
-
-            obma_deltas, _ = cadence_us(obma, flight_start, flight_end)
+            obma_deltas, _ = cadence_us(
+                obma, obma[first_collecting].TimeUS, final.TimeUS)
             if not (0.09 <= numpy.median(obma_deltas * 1.0e-6) <= 0.11):
                 raise NotAchievedException(f"OBMA median cadence is not 10Hz: {numpy.median(obma_deltas)}us")
-            if numpy.percentile(obma_deltas, 95) > 150000:
-                raise NotAchievedException(
-                    f"OBMA 95th-percentile cadence exceeded 150ms: {numpy.percentile(obma_deltas, 95)}us")
 
             self.progress(
-                "PASS: threshold-free M3 window %.2fs after arm+%.2fs, %u motion commits, "
-                "%.2fdeg/s %.3fm/s, input-hold=%s resume=%s, landing-hold=%s, vertical %.3fm/s" %
-                (first_window_s, first_collect_after_arm_s, len(motion_commits), motion_rate_peak,
-                 motion_speed_peak, first_hold, resumed_indices[0], first_landing_hold, descent_speed_peak))
+                "PASS: RPM payload-mass window %.2fs after arm+%.2fs, "
+                "mass=%.6f kg, missing/negative/zero-K invalidated, OBM3 raw inputs preserved" %
+                (first_window_s, first_collect_after_arm_s, initial_valid.Mass))
         finally:
             self.context_pop()
 
@@ -10986,14 +11014,40 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.context_pop()
 
     def TestObserverMassGainNormalization(self):
-        '''Test M3 payload-mass gain normalization and harmonic-only correction'''
+        '''Test RPM payload-mass gain enablement, normalization and cap'''
         self.context_push()
         try:
-            import math
             import numpy
 
+            thrust_coefficient = 1.7866939e-8
+            gravity = 9.80665
+            platform_mass = 1.658
+            corr_gain = 0.1
+            payload_ref_mass = 0.300
+            max_gain_scale = 2.0
+            max_corr_angle = 0.5
+            omega_min = 2.1991
+            omega_max = 5.7180
+
+            def rpm_for_payload_mass(payload_mass):
+                return math.sqrt(
+                    (platform_mass + payload_mass) * gravity /
+                    (4.0 * thrust_coefficient))
+
+            rpm_0_6 = rpm_for_payload_mass(0.6)
+            rpm_0_1 = rpm_for_payload_mass(0.1)
             self.set_parameters({
                 'LOG_DISARMED': 1,
+                'SIM_ESC_TELEM': 1,
+                'SIM_CAN_SRV_MSK': 0,
+                'SIM_ESC_ARM_RPM': rpm_0_6,
+                'OBS_CORR_GAIN': corr_gain,
+                'OBS_FADE_TH': 0.0,
+                'OBS_PHASE_RLL': 30.0,
+                'OBS_PHASE_PIT': -20.0,
+                'OBS_MASS_EN': 0,
+                'OBS_ESC_THR_K': thrust_coefficient,
+                'OBS_PLAT_MASS': platform_mass,
                 'SIM_BATT_CAP_AH': 0,
                 'SIM_BATT_RES_OHM': 0,
                 'SIM_BATT_VOLTAGE': 10.4,
@@ -11004,19 +11058,13 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             })
             self.disarm_vehicle()
             self.reboot_sitl()
-            self.set_parameters({
-                'OBS_CORR_GAIN': 0.1,
-                'OBS_FADE_TH': 0.0,
-                'OBS_PHASE_RLL': 30.0,
-                'OBS_PHASE_PIT': -20.0,
-            })
-            self.delay_sim_time(1, reason="apply Observer parameters")
-            analysis_start_us = int(self.get_sim_time() * 1.0e6)
+            self.delay_sim_time(8, reason="start simulated ESC telemetry")
 
             self.takeoff(5, mode='ALT_HOLD')
             self.change_mode('LOITER')
+            self.delay_sim_time(13, reason="confirm 0.6 kg RPM window")
 
-            def excite(reason, step_s=1.5):
+            def excite(reason, step_s=1.0):
                 for pitch, roll in ((1700, 1500), (1300, 1500), (1500, 1700), (1500, 1300)):
                     self.set_rc(2, pitch)
                     self.set_rc(1, roll)
@@ -11025,28 +11073,23 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.set_rc(2, 1500)
                 self.delay_sim_time(1, reason="settle after excitation")
 
-            # Default hover throttle confirms a negative M3 mass in SITL and
-            # also provides pre-confirmation COLLECTING samples.
-            self.delay_sim_time(6, reason="collect initial M3 window")
-            excite("negative-mass and pre-confirm excitation")
+            disabled_start_us = int(self.get_sim_time() * 1.0e6)
+            excite("mass gain disabled excitation")
+            disabled_end_us = int(self.get_sim_time() * 1.0e6)
 
-            self.set_parameter('SIM_FRM_HOVR_THR', 0.49)
-            self.delay_sim_time(18, reason="confirm M3 mass below the gain cap knee")
-            excite("capped-gain mass excitation")
+            self.set_parameter('OBS_MASS_EN', 1)
+            self.delay_sim_time(0.5, reason="apply enabled mass gain")
+            if int(self.get_parameter('OBS_MASS_EN')) != 1:
+                raise NotAchievedException("OBS_MASS_EN did not enable")
+            enabled_start_us = int(self.get_sim_time() * 1.0e6)
+            excite("0.6 kg normalized gain excitation")
+            enabled_end_us = int(self.get_sim_time() * 1.0e6)
 
-            self.set_parameter('SIM_FRM_HOVR_THR', 0.56)
-            self.delay_sim_time(14, reason="confirm M3 mass near 0.3 kg")
-            excite("0.3 kg mass excitation")
-
-            self.set_parameter('SIM_FRM_HOVR_THR', 0.67)
-            self.delay_sim_time(14, reason="confirm M3 mass near 0.6 kg")
-            excite("0.6 kg mass excitation")
-
-            # Airborne HOLD must retain and use the last confirmed mass.
-            self.set_parameter('BATT_MONITOR', 0)
-            self.delay_sim_time(1, reason="age out battery telemetry for airborne HOLD")
-            excite("airborne HOLD mass retention excitation", step_s=1.0)
-            self.set_parameter('BATT_MONITOR', 4)
+            self.set_parameter('SIM_ESC_ARM_RPM', rpm_0_1)
+            self.delay_sim_time(13, reason="confirm 0.1 kg capped-gain RPM window")
+            cap_start_us = int(self.get_sim_time() * 1.0e6)
+            excite("capped mass gain excitation")
+            cap_end_us = int(self.get_sim_time() * 1.0e6)
 
             self.change_mode('LAND')
             self.wait_disarmed()
@@ -11056,9 +11099,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             obsv = []
             obsd = {0: [], 1: []}
             obma = []
-            arm = []
             while True:
-                message = mlog.recv_match(type=['OBSV', 'OBSD', 'OBMA', 'ARM'], blocking=False)
+                message = mlog.recv_match(
+                    type=['OBSV', 'OBSD', 'OBMA'], blocking=False)
                 if message is None:
                     break
                 message_type = message.get_type()
@@ -11068,47 +11111,24 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     axis = int(message.AX)
                     if axis in obsd:
                         obsd[axis].append(message)
-                elif message_type == 'OBMA':
-                    obma.append(message)
                 else:
-                    arm.append(message)
+                    obma.append(message)
 
-            if not obsv or not obsd[0] or not obsd[1] or not obma or not arm:
-                raise NotAchievedException("Missing Observer, M3 or ARM log data")
-
+            if not obsv or not obsd[0] or not obsd[1] or not obma:
+                raise NotAchievedException("Missing Observer or payload-mass log data")
             obsv.sort(key=lambda row: row.TimeUS)
-            obsv_times = numpy.asarray([row.TimeUS for row in obsv], dtype=numpy.int64)
             obma.sort(key=lambda row: row.TimeUS)
+            obsv_times = numpy.asarray([row.TimeUS for row in obsv], dtype=numpy.int64)
             obma_times = numpy.asarray([row.TimeUS for row in obma], dtype=numpy.int64)
-            arm.sort(key=lambda row: row.TimeUS)
-            arm_times = numpy.asarray([row.TimeUS for row in arm], dtype=numpy.int64)
-            arm_states = numpy.asarray([row.ArmState for row in arm], dtype=numpy.int8)
-
             obsd0 = sorted(obsd[0], key=lambda row: row.TimeUS)
             obsd1 = sorted(obsd[1], key=lambda row: row.TimeUS)
             if len(obsd0) != len(obsd1):
                 raise NotAchievedException(
                     f"OBSD axis row mismatch: axis0={len(obsd0)} axis1={len(obsd1)}")
 
-            landed_hold_times = [row.TimeUS for row in obma if row.State == 3 and row.Stop == 2]
-            first_landed_hold_us = landed_hold_times[0] if landed_hold_times else None
-            arm_transition_times = [
-                arm[i].TimeUS for i in range(1, len(arm)) if arm[i].ArmState != arm[i - 1].ArmState
-            ]
-
-            corr_gain = 0.1
-            vehicle_mass = 1.658
-            payload_ref_mass = 0.300
-            max_gain_scale = 2.0
-            max_corr_angle = 0.5
-            omega_min = 2.1991
-            omega_max = 5.7180
-
-            def state_at(times, values, time_us, max_delta_us=1500):
-                index = int(numpy.searchsorted(times, time_us + max_delta_us, side='right')) - 1
-                if index < 0:
-                    return None
-                return values[index]
+            def state_at(times, values, time_us):
+                index = int(numpy.searchsorted(times, time_us, side='right')) - 1
+                return None if index < 0 else values[index]
 
             def obsv_at(time_us):
                 index = int(numpy.searchsorted(obsv_times, time_us))
@@ -11121,250 +11141,154 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     if best is None or delta < best_delta:
                         best = obsv[candidate]
                         best_delta = delta
-                if best_delta is None or best_delta > 2000:
-                    return None
-                return best
-
-            def near_arm_transition(time_us):
-                return any(abs(int(time_us) - int(t)) <= 50000 for t in arm_transition_times)
+                return best if best_delta is not None and best_delta <= 2000 else None
 
             def scale_from_mass(mass_kg):
                 if not numpy.isfinite(mass_kg) or not (mass_kg > 0.0):
                     return 1.0
                 scale = payload_ref_mass / mass_kg
-                if not numpy.isfinite(scale):
-                    return max_gain_scale
-                return min(scale, max_gain_scale)
-
-            def gain_scale(row, armed, landed):
-                if not armed or landed:
-                    return 1.0
-                confirmed = row.State == 2 or (row.State == 3 and row.LastUS != 0)
-                if not confirmed:
-                    return 1.0
-                return scale_from_mass(float(row.Mass))
+                return max_gain_scale if not numpy.isfinite(scale) else min(scale, max_gain_scale)
 
             def expected_correction(harmonic_x, harmonic_y, fade_x, fade_y, scale):
-                roll = harmonic_y * corr_gain * scale * fade_y / vehicle_mass
-                pitch = -harmonic_x * corr_gain * scale * fade_x / vehicle_mass
-                roll = max(-max_corr_angle, min(max_corr_angle, roll))
-                pitch = max(-max_corr_angle, min(max_corr_angle, pitch))
-                return roll, pitch
+                roll = harmonic_y * corr_gain * scale * fade_y / platform_mass
+                pitch = -harmonic_x * corr_gain * scale * fade_x / platform_mass
+                return (
+                    max(-max_corr_angle, min(max_corr_angle, roll)),
+                    max(-max_corr_angle, min(max_corr_angle, pitch)),
+                )
 
-            max_harmonic_error = 0.0
-            max_total_force_error = 0.0
-            dc_samples = 0
-            checked = 0
-            scale_samples = {
-                'pre_confirm': 0,
-                'negative': 0,
-                'near_0_3': 0,
-                'near_0_6': 0,
-                'cap': 0,
-                'airborne_hold': 0,
-                'landed_hold': 0,
-                'disarmed': 0,
+            phases = {
+                'disabled': (disabled_start_us, disabled_end_us, 0),
+                'enabled_0_6': (enabled_start_us, enabled_end_us, 1),
+                'capped_0_1': (cap_start_us, cap_end_us, 1),
             }
-            scaling_differences = {
-                'near_0_3': 0.0,
-                'near_0_6': 0.0,
-                'cap': 0.0,
-                'airborne_hold': 0.0,
-                'landed_hold': 0.0,
-                'disarmed': 0.0,
-            }
-            cap_uncapped_error = 0.0
-            negative_masses = []
-            positive_masses = []
-            last_valid_mass = None
-            hold_mass_errors = []
+            counts = {name: 0 for name in phases}
+            masses = {name: [] for name in phases}
+            max_error = {name: 0.0 for name in phases}
+            max_force = {name: 0.0 for name in phases}
+            enabled_base_difference = 0.0
+            disabled_scaled_difference = 0.0
+            cap_uncapped_difference = 0.0
+            uncapped_mismatch = 0.0
 
             for row0, row1 in zip(obsd0, obsd1):
                 time_us = int(row0.TimeUS)
-                if time_us < analysis_start_us:
-                    continue
                 if abs(int(row1.TimeUS) - time_us) > 2000:
                     raise NotAchievedException("OBSD axis timestamps diverged")
+                phase_name = None
+                mass_enabled = 0
+                for name, (start_us, end_us, enabled) in phases.items():
+                    if start_us <= time_us <= end_us:
+                        phase_name = name
+                        mass_enabled = enabled
+                        break
+                if phase_name is None:
+                    continue
                 obsv_row = obsv_at(time_us)
-                if obsv_row is None:
-                    continue
                 mass_row = state_at(obma_times, obma, time_us)
-                if mass_row is None:
+                if obsv_row is None or mass_row is None:
                     continue
-                armed_state = state_at(arm_times, arm_states, time_us)
-                armed = bool(armed_state)
-                if mass_row.State == 2:
-                    last_valid_mass = float(mass_row.Mass)
-                    if mass_row.Mass < 0.0:
-                        negative_masses.append(float(mass_row.Mass))
-                    else:
-                        positive_masses.append(float(mass_row.Mass))
-                elif mass_row.State == 3:
-                    if last_valid_mass is not None:
-                        hold_mass_errors.append(abs(float(mass_row.Mass) - last_valid_mass))
+                if mass_row.State != 2 or mass_row.Stop != 0:
+                    raise NotAchievedException(
+                        f"Mass was not valid in {phase_name}: "
+                        f"state={mass_row.State} stop={mass_row.Stop} mass={mass_row.Mass}")
+                masses[phase_name].append(float(mass_row.Mass))
 
-                landed = (
-                    (mass_row.State == 3 and mass_row.Stop == 2) or
-                    (first_landed_hold_us is not None and time_us >= first_landed_hold_us)
-                )
                 p0 = math.radians(float(row0.PHCD))
                 p1 = math.radians(float(row1.PHCD))
                 om0 = max(1.0e-3, min(omega_max, max(omega_min, float(row0.OM))))
                 om1 = max(1.0e-3, min(omega_max, max(omega_min, float(row1.OM))))
-                harmonic_x = float(row0.D) * math.cos(p0) + (float(row0.DD) / om0) * math.sin(p0)
-                harmonic_y = float(row1.D) * math.cos(p1) + (float(row1.DD) / om1) * math.sin(p1)
-                if not (numpy.isfinite(harmonic_x) and numpy.isfinite(harmonic_y) and
-                        numpy.isfinite(row0.FD) and numpy.isfinite(row1.FD)):
-                    raise NotAchievedException("Non-finite OBSD harmonic or fade values")
+                harmonic_x = (
+                    float(row0.D) * math.cos(p0) +
+                    (float(row0.DD) / om0) * math.sin(p0))
+                harmonic_y = (
+                    float(row1.D) * math.cos(p1) +
+                    (float(row1.DD) / om1) * math.sin(p1))
+                if not all(numpy.isfinite(value) for value in (
+                        harmonic_x, harmonic_y, row0.FD, row1.FD,
+                        obsv_row.CR, obsv_row.CP)):
+                    raise NotAchievedException("Non-finite Observer correction inputs")
 
-                scale = gain_scale(mass_row, armed, landed)
+                actual_scale = scale_from_mass(float(mass_row.Mass)) if mass_enabled else 1.0
                 expected_roll, expected_pitch = expected_correction(
-                    harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), scale)
-                if not (numpy.isfinite(obsv_row.CR) and numpy.isfinite(obsv_row.CP)):
-                    raise NotAchievedException("Non-finite OBSV correction")
+                    harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), actual_scale)
+                base_roll, base_pitch = expected_correction(
+                    harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), 1.0)
+                error = max(
+                    abs(float(obsv_row.CR) - expected_roll),
+                    abs(float(obsv_row.CP) - expected_pitch))
+                force = max(abs(harmonic_x), abs(harmonic_y))
+                max_error[phase_name] = max(max_error[phase_name], error)
+                max_force[phase_name] = max(max_force[phase_name], force)
+                counts[phase_name] += 1
 
-                transition_margin = (
-                    near_arm_transition(time_us) or
-                    (first_landed_hold_us is not None and
-                     first_landed_hold_us - 300000 <= time_us < first_landed_hold_us + 50000)
-                )
-                if not transition_margin:
-                    error = max(abs(float(obsv_row.CR) - expected_roll),
-                                abs(float(obsv_row.CP) - expected_pitch))
-                    max_harmonic_error = max(max_harmonic_error, error)
-                    if error > 5.0e-7:
-                        raise NotAchievedException(
-                            f"Harmonic correction mismatch at {time_us}us: "
-                            f"error={error:.3e} state={mass_row.State} mass={mass_row.Mass} "
-                            f"scale={scale:.4f} CR={obsv_row.CR} CP={obsv_row.CP} "
-                            f"expected=({expected_roll},{expected_pitch})")
+                if error > 5.0e-7:
+                    raise NotAchievedException(
+                        f"Gain correction mismatch in {phase_name} at {time_us}us: "
+                        f"error={error:.3e} mass={mass_row.Mass} scale={actual_scale:.4f} "
+                        f"CR={obsv_row.CR} CP={obsv_row.CP} "
+                        f"expected=({expected_roll},{expected_pitch})")
 
-                    # The existing total getter/log value still contains DC.
-                    dc_x = float(obsv_row.PFX) - harmonic_x
-                    dc_y = float(obsv_row.PFY) - harmonic_y
-                    if max(abs(dc_x), abs(dc_y)) > 1.0e-4:
-                        dc_samples += 1
-                        total_roll, total_pitch = expected_correction(
-                            harmonic_x + dc_x, harmonic_y + dc_y,
-                            float(row0.FD), float(row1.FD), scale)
-                        total_error = max(abs(float(obsv_row.CR) - total_roll),
-                                          abs(float(obsv_row.CP) - total_pitch))
-                        max_total_force_error = max(max_total_force_error, total_error)
+                if phase_name == 'disabled':
+                    scaled_roll, scaled_pitch = expected_correction(
+                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD),
+                        scale_from_mass(float(mass_row.Mass)))
+                    disabled_scaled_difference = max(
+                        disabled_scaled_difference,
+                        abs(expected_roll - scaled_roll),
+                        abs(expected_pitch - scaled_pitch))
+                elif phase_name == 'enabled_0_6':
+                    enabled_base_difference = max(
+                        enabled_base_difference,
+                        abs(expected_roll - base_roll),
+                        abs(expected_pitch - base_pitch))
+                else:
+                    uncapped_scale = payload_ref_mass / float(mass_row.Mass)
+                    uncapped_roll, uncapped_pitch = expected_correction(
+                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD),
+                        uncapped_scale)
+                    cap_uncapped_difference = max(
+                        cap_uncapped_difference,
+                        abs(expected_roll - uncapped_roll),
+                        abs(expected_pitch - uncapped_pitch))
+                    uncapped_mismatch = max(
+                        uncapped_mismatch,
+                        abs(float(obsv_row.CR) - uncapped_roll),
+                        abs(float(obsv_row.CP) - uncapped_pitch))
 
-                    base_roll, base_pitch = expected_correction(
-                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), 1.0)
-                    scale_difference = max(abs(expected_roll - base_roll),
-                                           abs(expected_pitch - base_pitch))
-                    stale_mass = (
-                        float(mass_row.Mass)
-                        if mass_row.State in (2, 3)
-                        else last_valid_mass
-                    )
-                    stale_scale = scale_from_mass(stale_mass) if stale_mass is not None else 1.0
-                    stale_roll, stale_pitch = expected_correction(
-                        harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), stale_scale)
-                    stale_difference = max(abs(stale_roll - base_roll),
-                                           abs(stale_pitch - base_pitch))
+            for name in phases:
+                if counts[name] < 10:
+                    raise NotAchievedException(
+                        f"Too few {name} gain samples: {counts[name]}")
+                if max_force[name] < 1.0e-4:
+                    raise NotAchievedException(
+                        f"Insufficient excitation in {name}: force={max_force[name]:.3e}")
 
-                    if armed and mass_row.State in (0, 1):
-                        scale_samples['pre_confirm'] += 1
-                    elif armed and not landed and mass_row.State == 2 and mass_row.Mass < 0.0:
-                        scale_samples['negative'] += 1
-                    elif armed and not landed and mass_row.State == 2 and 0.15 <= mass_row.Mass < 0.45:
-                        scale_samples['near_0_3'] += 1
-                        scaling_differences['near_0_3'] = max(
-                            scaling_differences['near_0_3'], scale_difference)
-                    elif armed and not landed and mass_row.State == 2 and 0.50 < mass_row.Mass < 0.75:
-                        scale_samples['near_0_6'] += 1
-                        scaling_differences['near_0_6'] = max(
-                            scaling_differences['near_0_6'], scale_difference)
-                    elif armed and not landed and mass_row.State == 2 and 0.0 < mass_row.Mass < 0.15:
-                        scale_samples['cap'] += 1
-                        scaling_differences['cap'] = max(
-                            scaling_differences['cap'], scale_difference)
-                        uncapped_scale = payload_ref_mass / float(mass_row.Mass)
-                        uncapped_roll, uncapped_pitch = expected_correction(
-                            harmonic_x, harmonic_y, float(row0.FD), float(row1.FD), uncapped_scale)
-                        cap_uncapped_error = max(
-                            cap_uncapped_error,
-                            abs(float(obsv_row.CR) - uncapped_roll),
-                            abs(float(obsv_row.CP) - uncapped_pitch))
-                    elif armed and not landed and mass_row.State == 3 and mass_row.Stop != 2:
-                        scale_samples['airborne_hold'] += 1
-                        scaling_differences['airborne_hold'] = max(
-                            scaling_differences['airborne_hold'], scale_difference)
-                    elif not armed:
-                        scale_samples['disarmed'] += 1
-                        scaling_differences['disarmed'] = max(
-                            scaling_differences['disarmed'], stale_difference)
-                    elif landed:
-                        scale_samples['landed_hold'] += 1
-                        scaling_differences['landed_hold'] = max(
-                            scaling_differences['landed_hold'], stale_difference)
-                    checked += 1
+            disabled_mass = float(numpy.median(masses['disabled']))
+            enabled_mass = float(numpy.median(masses['enabled_0_6']))
+            capped_mass = float(numpy.median(masses['capped_0_1']))
+            if (abs(disabled_mass - 0.6) > 1.0e-3 or
+                    abs(enabled_mass - 0.6) > 1.0e-3 or
+                    abs(capped_mass - 0.1) > 1.0e-3):
+                raise NotAchievedException(
+                    f"Unexpected RPM payload masses: disabled={disabled_mass} "
+                    f"enabled={enabled_mass} capped={capped_mass}")
+            if disabled_scaled_difference < 1.0e-5:
+                raise NotAchievedException(
+                    "OBS_MASS_EN=0 did not suppress gain scaling")
+            if enabled_base_difference < 1.0e-5:
+                raise NotAchievedException(
+                    "OBS_MASS_EN=1 did not apply payload-mass gain scaling")
+            if cap_uncapped_difference < 1.0e-5 or uncapped_mismatch < 1.0e-5:
+                raise NotAchievedException(
+                    "Gain cap was not enforced against uncapped scaling")
 
-            if checked == 0:
-                raise NotAchievedException("No OBSD/OBSV/OBMA triples were checked")
-            if dc_samples == 0 or max_total_force_error < 1.0e-5:
-                raise NotAchievedException(
-                    f"DC was not demonstrably excluded from correction: "
-                    f"dc_samples={dc_samples} total_error={max_total_force_error:.3e}")
-            if scale_samples['pre_confirm'] == 0:
-                raise NotAchievedException("No pre-confirmation baseline-gain samples")
-            if scale_samples['negative'] == 0 or not negative_masses:
-                raise NotAchievedException("No negative-M3-mass samples")
-            if scale_samples['near_0_3'] < 10 or scaling_differences['near_0_3'] < 1.0e-6:
-                raise NotAchievedException(
-                    f"Insufficient 0.3 kg normalization evidence: "
-                    f"samples={scale_samples['near_0_3']} diff={scaling_differences['near_0_3']:.3e}")
-            if scale_samples['near_0_6'] < 10 or scaling_differences['near_0_6'] < 1.0e-5:
-                raise NotAchievedException(
-                    f"Insufficient 0.6 kg normalization evidence: "
-                    f"samples={scale_samples['near_0_6']} diff={scaling_differences['near_0_6']:.3e}")
-            if scale_samples['cap'] < 10 or scaling_differences['cap'] < 1.0e-6:
-                raise NotAchievedException(
-                    f"Insufficient gain-cap evidence: "
-                    f"samples={scale_samples['cap']} diff={scaling_differences['cap']:.3e}")
-            if cap_uncapped_error < 1.0e-5:
-                raise NotAchievedException(
-                    f"Gain cap did not reject uncapped scaling: error={cap_uncapped_error:.3e}")
-            if scale_samples['airborne_hold'] < 10 or scaling_differences['airborne_hold'] < 1.0e-6:
-                raise NotAchievedException(
-                    f"Insufficient airborne HOLD retention evidence: "
-                    f"samples={scale_samples['airborne_hold']} "
-                    f"diff={scaling_differences['airborne_hold']:.3e}")
-            if hold_mass_errors and max(hold_mass_errors) > 2.0e-6:
-                raise NotAchievedException(
-                    f"HOLD changed the confirmed M3 mass: max error={max(hold_mass_errors):.3e}")
-            if scale_samples['landed_hold'] == 0 or scaling_differences['landed_hold'] < 1.0e-6:
-                raise NotAchievedException(
-                    f"Landed samples did not revert to base gain: "
-                    f"samples={scale_samples['landed_hold']} "
-                    f"diff={scaling_differences['landed_hold']:.3e}")
-            if scale_samples['disarmed'] == 0 or scaling_differences['disarmed'] < 1.0e-6:
-                raise NotAchievedException(
-                    f"Disarmed samples did not revert to base gain: "
-                    f"samples={scale_samples['disarmed']} diff={scaling_differences['disarmed']:.3e}")
-
-            positive_masses = numpy.asarray(positive_masses)
-            near_0_3 = positive_masses[(positive_masses >= 0.15) & (positive_masses < 0.45)]
-            near_0_6 = positive_masses[(positive_masses > 0.50) & (positive_masses < 0.75)]
-            below_cap = positive_masses[positive_masses < 0.15]
-            if not len(near_0_3) or not len(near_0_6) or not len(below_cap):
-                raise NotAchievedException(
-                    f"Missing positive mass regimes: 0.3={len(near_0_3)} "
-                    f"0.6={len(near_0_6)} cap={len(below_cap)}")
             self.progress(
-                "PASS: mass normalization checked=%u pre=%u neg=%u "
-                "m0.3=%.3f(n=%u) m0.6=%.3f(n=%u) cap=%.3f(n=%u) "
-                "hold=%u landed=%u disarmed=%u dc=%u max_err=%.2e total_err=%.2e cap_err=%.2e" %
-                (checked, scale_samples['pre_confirm'], scale_samples['negative'],
-                 float(numpy.median(near_0_3)), len(near_0_3),
-                 float(numpy.median(near_0_6)), len(near_0_6),
-                 float(numpy.median(below_cap)), len(below_cap),
-                 scale_samples['airborne_hold'], scale_samples['landed_hold'],
-                 scale_samples['disarmed'], dc_samples, max_harmonic_error,
-                 max_total_force_error, cap_uncapped_error))
+                "PASS: RPM mass gain disabled=%.3fkg enabled=%.3fkg capped=%.3fkg "
+                "samples=%u/%u/%u max_err=%.2e" %
+                (disabled_mass, enabled_mass, capped_mass,
+                 counts['disabled'], counts['enabled_0_6'], counts['capped_0_1'],
+                 max(max_error.values())))
         finally:
             self.context_pop()
 

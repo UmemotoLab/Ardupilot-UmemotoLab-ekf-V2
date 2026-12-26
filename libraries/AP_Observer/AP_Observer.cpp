@@ -139,17 +139,25 @@ const AP_Param::GroupInfo AP_Observer::var_info[] = {
 
     // @Param: ESC_THR_K
     // @DisplayName: ESC Thrust Coefficient
-    // @Description: Common passive thrust coefficient for all four motors in N/RPM^2; 0 disables the estimate
-    // @Range: 0.0 1000000.0
+    // @Description: Common thrust coefficient for all four motors in N/RPM^2; nonpositive disables thrust, payload-mass and gain estimates
+    // @Range: 0.0 1.0
     // @User: Advanced
-    AP_GROUPINFO("ESC_THR_K", 40, AP_Observer, _esc_thrust_coefficient, 0.0f),
+    AP_GROUPINFO("ESC_THR_K", 40, AP_Observer, _esc_thrust_coefficient, 1.7866939e-8f),
 
     // @Param: MASS_EN
-    // @DisplayName: Enable M3 Mass Estimation
-    // @Description: Enable estimating payload mass and using it to scale the Observer correction gain
+    // @DisplayName: Enable Payload Mass Gain Correction
+    // @Description: Use estimated payload mass to scale the Observer correction gain; payload-mass estimation and logging remain active when disabled
     // @Values: 0:Disabled,1:Enabled
     // @User: Advanced
     AP_GROUPINFO("MASS_EN", 41, AP_Observer, _mass_enable, 1),
+
+    // @Param: PLAT_MASS
+    // @DisplayName: Platform Mass
+    // @Description: Platform mass without payload used in the RPM payload-mass estimate
+    // @Range: 0.0 100.0
+    // @Units: kg
+    // @User: Advanced
+    AP_GROUPINFO("PLAT_MASS", 42, AP_Observer, _platform_mass, 1.658f),
 
     AP_GROUPEND
 };
@@ -493,12 +501,14 @@ void AP_Observer::update(bool armed, bool landed)
     float throttle = motors->get_throttle_out();
     float thrust = -(THRUST_SCALE * throttle + THRUST_OFFSET) * g;
 
+    const float platform_mass = get_platform_mass_kg();
+
     // ペイロード力計算
     Vector3f payload;
     Vector3f accel = AP::ins().get_accel();
-    payload.x = UAV_mass * accel.x;
-    payload.y = UAV_mass * accel.y;
-    payload.z = UAV_mass * accel.z - thrust;
+    payload.x = platform_mass * accel.x;
+    payload.y = platform_mass * accel.y;
+    payload.z = platform_mass * accel.z - thrust;
 
     // フィルタ適用（無効化）
     // _payload_filtered = _payload_filter.apply(payload);
@@ -517,14 +527,10 @@ void AP_Observer::update(bool armed, bool landed)
     // EKFによる調和外力へ軸別位相進みを適用
     current_filtered_force = get_phase_advanced_force();
 
-    // Update M3 before applying the correction so disarm/land transitions
-    // cannot use the previous cycle's confirmed payload mass.
-    const bool mass_enabled = _mass_enable.get() != 0;
-    if (!mass_enabled) {
-        reset_payload_mass_estimator(PayloadStopReason::DISARMED);
-    } else {
-        update_payload_mass_estimator(armed, landed, now_ms);
-    }
+    // Estimate payload mass before applying the correction so disarm/land
+    // transitions cannot use the previous cycle's confirmed payload mass.
+    // Mass estimation and logging run even when gain correction is disabled.
+    update_payload_mass_estimator(armed, landed, now_ms);
 
     if (!_control_enabled) {
         // When control is disabled, output identity correction (no attitude change)
@@ -569,8 +575,9 @@ Vector3f AP_Observer::calculate_correction_euler_from_force(const Vector3f& harm
     const float force_x = isfinite(harmonic_force.x) ? harmonic_force.x : 0.0f;
     const float fade_roll = isfinite(_fade_gain[1]) ? _fade_gain[1] : 0.0f;
     const float fade_pitch = isfinite(_fade_gain[0]) ? _fade_gain[0] : 0.0f;
-    float roll  =  force_y * correction_gain * fade_roll / UAV_mass;
-    float pitch = -force_x * correction_gain * fade_pitch / UAV_mass;
+    const float platform_mass = get_platform_mass_kg();
+    float roll  =  force_y * correction_gain * fade_roll / platform_mass;
+    float pitch = -force_x * correction_gain * fade_pitch / platform_mass;
 
     float max_angle = _max_correction_angle.get();
     if (!isfinite(max_angle)) {
@@ -646,7 +653,15 @@ float AP_Observer::get_payload_mass_gain_scale(bool armed, bool landed) const
     if (!isfinite(scale)) {
         return PAYLOAD_GAIN_SCALE_MAX;
     }
-    return MIN(scale, PAYLOAD_GAIN_SCALE_MAX);
+    return (scale < PAYLOAD_GAIN_SCALE_MAX) ? scale : PAYLOAD_GAIN_SCALE_MAX;
+}
+
+float AP_Observer::get_platform_mass_kg() const
+{
+    const float platform_mass = _platform_mass.get();
+    return (isfinite(platform_mass) && platform_mass > 0.0f)
+        ? platform_mass
+        : DEFAULT_PLATFORM_MASS_KG;
 }
 
 float AP_Observer::get_axis_estimated_amplitude(uint8_t axis) const
@@ -693,6 +708,54 @@ bool AP_Observer::get_payload_motor_outputs(uint16_t pwm[4]) const
     return true;
 }
 
+bool AP_Observer::get_payload_esc_rpm_samples(float rpm[4], uint8_t valid[4],
+                                               double &rpm_squared_sum) const
+{
+    const float invalid_rpm = AP_Logger::quiet_nanf();
+    for (uint8_t i = 0; i < 4; i++) {
+        rpm[i] = invalid_rpm;
+        valid[i] = 0;
+    }
+    rpm_squared_sum = 0.0;
+
+#if HAL_WITH_ESC_TELEM
+    bool inputs_valid = true;
+    uint32_t motor_channel_mask = 0;
+
+    for (uint8_t i = 0; i < 4; i++) {
+        const auto function = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
+        const uint32_t channel_mask = SRV_Channels::get_output_channel_mask(function);
+        uint8_t channel = 0;
+        const bool have_channel = SRV_Channels::find_channel(function, channel);
+        const bool unique_channel =
+            have_channel &&
+            channel_mask != 0 &&
+            (channel_mask & (channel_mask - 1U)) == 0U &&
+            (motor_channel_mask & channel_mask) == 0U &&
+            (1U << channel) == channel_mask;
+        if (!unique_channel) {
+            inputs_valid = false;
+        } else {
+            motor_channel_mask |= channel_mask;
+        }
+        if (!have_channel || !AP::esc_telem().get_rpm(channel, rpm[i])) {
+            inputs_valid = false;
+            continue;
+        }
+        valid[i] = 1;
+        if (!isfinite(rpm[i]) || rpm[i] < 0.0f) {
+            inputs_valid = false;
+            continue;
+        }
+        rpm_squared_sum += static_cast<double>(rpm[i]) * static_cast<double>(rpm[i]);
+    }
+
+    return inputs_valid && isfinite(rpm_squared_sum);
+#else
+    return false;
+#endif
+}
+
 bool AP_Observer::get_payload_battery_voltage(float &voltage, uint32_t now_ms, uint32_t max_age_ms) const
 {
     voltage = AP_Logger::quiet_nanf();
@@ -713,13 +776,13 @@ void AP_Observer::clear_payload_samples()
 {
     payload_sample_count = 0;
     payload_sample_head = 0;
-    payload_mean_z_v = 0.0f;
-    payload_stddev_v = 0.0f;
+    payload_mean_rpm_squared = 0.0f;
+    payload_stddev_rpm_squared = 0.0f;
 }
 
-void AP_Observer::append_payload_sample(uint32_t now_ms, float z_v)
+void AP_Observer::append_payload_sample(uint32_t now_ms, float rpm_squared_sum)
 {
-    payload_samples[payload_sample_head] = {now_ms, z_v};
+    payload_samples[payload_sample_head] = {now_ms, rpm_squared_sum};
     payload_sample_head = (payload_sample_head + 1U) % PAYLOAD_WINDOW_SAMPLES;
     if (payload_sample_count < PAYLOAD_WINDOW_SAMPLES) {
         payload_sample_count++;
@@ -730,8 +793,8 @@ void AP_Observer::append_payload_sample(uint32_t now_ms, float z_v)
 void AP_Observer::calculate_payload_window_statistics()
 {
     if (payload_sample_count == 0) {
-        payload_mean_z_v = 0.0f;
-        payload_stddev_v = 0.0f;
+        payload_mean_rpm_squared = 0.0f;
+        payload_stddev_rpm_squared = 0.0f;
         return;
     }
 
@@ -739,9 +802,9 @@ void AP_Observer::calculate_payload_window_statistics()
     double sum = 0.0;
     for (uint8_t i = 0; i < payload_sample_count; i++) {
         const uint8_t index = (oldest + i) % PAYLOAD_WINDOW_SAMPLES;
-        sum += payload_samples[index].z_v;
+        sum += payload_samples[index].rpm_squared_sum;
     }
-    payload_mean_z_v = static_cast<float>(sum / payload_sample_count);
+    payload_mean_rpm_squared = static_cast<float>(sum / payload_sample_count);
 
     const uint8_t stddev_count = (payload_sample_count < PAYLOAD_STDDEV_SAMPLES)
         ? payload_sample_count
@@ -750,29 +813,49 @@ void AP_Observer::calculate_payload_window_statistics()
     double recent_sum = 0.0;
     for (uint8_t i = 0; i < stddev_count; i++) {
         const uint8_t index = (stddev_oldest + i) % PAYLOAD_WINDOW_SAMPLES;
-        recent_sum += payload_samples[index].z_v;
+        recent_sum += payload_samples[index].rpm_squared_sum;
     }
     const double recent_mean = recent_sum / stddev_count;
     double squared_deviation_sum = 0.0;
     for (uint8_t i = 0; i < stddev_count; i++) {
         const uint8_t index = (stddev_oldest + i) % PAYLOAD_WINDOW_SAMPLES;
-        const double deviation = payload_samples[index].z_v - recent_mean;
+        const double deviation = payload_samples[index].rpm_squared_sum - recent_mean;
         squared_deviation_sum += deviation * deviation;
     }
-    payload_stddev_v = (stddev_count > 1U)
+    payload_stddev_rpm_squared = (stddev_count > 1U)
         ? static_cast<float>(sqrt(squared_deviation_sum / (stddev_count - 1U)))
         : 0.0f;
 }
 
-void AP_Observer::confirm_payload_mass(uint32_t now_ms)
+bool AP_Observer::confirm_payload_mass(uint32_t now_ms)
 {
-    const double mass = 0.37976916525795956 * static_cast<double>(payload_mean_z_v) - 3.102909296984804;
+    const float coefficient = _esc_thrust_coefficient.get();
+    const float platform_mass = _platform_mass.get();
+    const double mean_rpm_squared = static_cast<double>(payload_mean_rpm_squared);
+    if (!isfinite(coefficient) || coefficient <= 0.0f ||
+        !isfinite(platform_mass) || platform_mass <= 0.0f ||
+        !isfinite(mean_rpm_squared) || mean_rpm_squared < 0.0) {
+        return false;
+    }
+
+    const double mass =
+        (static_cast<double>(coefficient) / static_cast<double>(MASS_GRAVITY)) * mean_rpm_squared -
+        static_cast<double>(platform_mass);
+    if (!isfinite(mass) || mass < 0.0) {
+        return false;
+    }
+
     payload_mass_kg = static_cast<float>(mass);
+    if (!isfinite(payload_mass_kg) || payload_mass_kg < 0.0f) {
+        payload_mass_kg = 0.0f;
+        return false;
+    }
     payload_last_confirm_us = static_cast<uint64_t>(now_ms) * 1000ULL;
     payload_last_commit_ms = now_ms;
     payload_state = PayloadMassState::VALID;
     payload_stop_reason = PayloadStopReason::NONE;
     payload_collecting = true;
+    return true;
 }
 
 void AP_Observer::reset_payload_mass_estimator(PayloadStopReason reason)
@@ -836,23 +919,31 @@ void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_
         return;
     }
 
-    uint16_t pwm[4] = {};
-    if (!get_payload_motor_outputs(pwm)) {
+    const float coefficient = _esc_thrust_coefficient.get();
+    if (!isfinite(coefficient) || coefficient <= 0.0f) {
+        interrupt_payload_mass_estimator(PayloadStopReason::THRUST_COEFFICIENT_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    const float platform_mass = _platform_mass.get();
+    if (!isfinite(platform_mass) || platform_mass <= 0.0f) {
+        interrupt_payload_mass_estimator(PayloadStopReason::PLATFORM_MASS_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+
+    float rpm[4];
+    uint8_t rpm_valid[4];
+    double rpm_squared_sum = 0.0;
+    if (!get_payload_esc_rpm_samples(rpm, rpm_valid, rpm_squared_sum)) {
         interrupt_payload_mass_estimator(PayloadStopReason::MOTORS_INVALID);
         Write_Automatic_Payload_Mass_Log(now_ms);
         return;
     }
 
-    float voltage = 0.0f;
-    if (!get_payload_battery_voltage(voltage, now_ms, PAYLOAD_MAX_INPUT_AGE_MS)) {
-        interrupt_payload_mass_estimator(PayloadStopReason::BATTERY_INVALID);
-        Write_Automatic_Payload_Mass_Log(now_ms);
-        return;
-    }
-
     if (!payload_collecting) {
-        // The first valid airborne motor/voltage sample starts a fresh window
-        // immediately.  Motion and input variance are diagnostics, not gates.
+        // The first valid airborne four-RPM sample starts a fresh window.
         clear_payload_samples();
         payload_collecting = true;
         if (payload_state == PayloadMassState::UNINITIALIZED) {
@@ -861,15 +952,20 @@ void AP_Observer::update_payload_mass_estimator(bool armed, bool landed, uint32_
         }
     }
 
-    const double mean_pwm = (static_cast<double>(pwm[0]) + static_cast<double>(pwm[1]) +
-                             static_cast<double>(pwm[2]) + static_cast<double>(pwm[3])) * 0.25;
-    const float z_v = static_cast<float>(((mean_pwm - 1000.0) / 1000.0) * static_cast<double>(voltage));
-    append_payload_sample(now_ms, z_v);
+    const float sample_rpm_squared_sum = static_cast<float>(rpm_squared_sum);
+    if (!isfinite(sample_rpm_squared_sum)) {
+        interrupt_payload_mass_estimator(PayloadStopReason::MOTORS_INVALID);
+        Write_Automatic_Payload_Mass_Log(now_ms);
+        return;
+    }
+    append_payload_sample(now_ms, sample_rpm_squared_sum);
 
     if (payload_sample_count == PAYLOAD_WINDOW_SAMPLES) {
         if (payload_state != PayloadMassState::VALID ||
             now_ms - payload_last_commit_ms >= PAYLOAD_UPDATE_PERIOD_MS) {
-            confirm_payload_mass(now_ms);
+            if (!confirm_payload_mass(now_ms)) {
+                interrupt_payload_mass_estimator(PayloadStopReason::MASS_INVALID);
+            }
         }
     }
 
@@ -889,8 +985,8 @@ void AP_Observer::Write_Automatic_Payload_Mass_Log(uint32_t now_ms)
         const uint8_t oldest = (payload_sample_head + PAYLOAD_WINDOW_SAMPLES - payload_sample_count) % PAYLOAD_WINDOW_SAMPLES;
         window_ms = now_ms - payload_samples[oldest].time_ms + PAYLOAD_SAMPLE_PERIOD_MS;
     }
-    const float stddev_v = (payload_sample_count >= PAYLOAD_STDDEV_SAMPLES)
-        ? payload_stddev_v
+    const float stddev_rpm_squared = (payload_sample_count >= PAYLOAD_STDDEV_SAMPLES)
+        ? payload_stddev_rpm_squared
         : AP_Logger::quiet_nanf();
     uint32_t confirm_age_ms = 0;
     if (payload_last_confirm_us != 0) {
@@ -899,14 +995,14 @@ void AP_Observer::Write_Automatic_Payload_Mass_Log(uint32_t now_ms)
     }
     const float mass_kg = (payload_state == PayloadMassState::UNINITIALIZED) ? 0.0f : payload_mass_kg;
 
-    logger->Write("OBMA", "TimeUS,Mass,State,Stop,MeanZ,StdDev,N,WinMS,AgeMS,LastUS",
+    logger->Write("OBMA", "TimeUS,Mass,State,Stop,MeanR2,StdDev,N,WinMS,AgeMS,LastUS",
                   "s---------", "F---------", "QfBBffHIIQ",
                   get_current_time_us(),
                   mass_kg,
                   static_cast<uint8_t>(payload_state),
                   static_cast<uint8_t>(payload_stop_reason),
-                  payload_mean_z_v,
-                  stddev_v,
+                  payload_mean_rpm_squared,
+                  stddev_rpm_squared,
                   payload_sample_count,
                   window_ms,
                   confirm_age_ms,
@@ -982,28 +1078,22 @@ void AP_Observer::Write_Observer_Log()
                       ekf_axis_dbg_valid[axis]);
     }
 
-    // Passive M3 suspended-payload log at the existing nominal 100 Hz rate.
-    // Logger-only: no state or control feedback.
+    // Preserve legacy M3 raw inputs at the existing nominal 100 Hz rate.
     Write_Payload_Mass_Log();
 
     Write_Observer_ESC_Log();
 #endif
 }
 
-// M3 raw per-update payload-mass log (logger-only).  The automatic M3
-// estimate feeds payload-mass gain normalization in update().
-// Inputs mirror RCOU/BAT semantics: final PWM-equivalent outputs via
+// Legacy M3 raw-input log (logger-only). The field layout is unchanged so
+// existing logs and offline analysis tooling remain compatible.
+// M1..M4 mirror RCOU semantics: final PWM-equivalent outputs via
 // hal.rcout->read on the unique physical channels for Motor1..Motor4 (resolved
 // via SRV_Channels masks, never SRV_Channels::get_output_pwm(Function)), and
-// raw AP_BattMonitor instance 0 voltage.
-// Per-sample passive estimate (offline spec, kg):
-//   m = 0.37976916525795956 * (((mean(M1..M4) - 1000) / 1000) * V) - 3.102909296984804
-// The Mass field itself uses neutral log metadata (no kg unit in the logger);
-// kg is the offline-spec unit documented here, not a logger unit extension.
-// Disabled mass estimation or invalid inputs retain the row with NaN Mass
-// and log the available inputs. Signed extrapolation is preserved
-// (including low outputs); no filtering, window, gating, or state/control
-// feedback.
+// Volt is raw AP_BattMonitor instance 0 voltage. The old PWM/voltage mass
+// formula is intentionally absent; Mass is the current windowed RPM estimate
+// in kg, or NaN until a valid window confirms. OBS_MASS_EN does not gate this
+// logging or the estimate.
 void AP_Observer::Write_Payload_Mass_Log()
 {
 #if HAL_LOGGING_ENABLED
@@ -1013,16 +1103,15 @@ void AP_Observer::Write_Payload_Mass_Log()
     }
 
     uint16_t pwm[4] = {};
-    const bool motors_ok = get_payload_motor_outputs(pwm);
+    get_payload_motor_outputs(pwm);
     float volt = AP_Logger::quiet_nanf();
-    const bool volt_ok = get_payload_battery_voltage(volt, AP_HAL::millis(), 0);
+    get_payload_battery_voltage(volt, AP_HAL::millis(), 0);
 
     double mass = AP_Logger::quiet_nan();
-    if (_mass_enable.get() != 0 && motors_ok && volt_ok) {
-        const double mean = (static_cast<double>(pwm[0]) + static_cast<double>(pwm[1]) +
-                             static_cast<double>(pwm[2]) + static_cast<double>(pwm[3])) * 0.25;
-        const double r = (mean - 1000.0) / 1000.0;
-        mass = 0.37976916525795956 * (r * static_cast<double>(volt)) - 3.102909296984804;
+    if (payload_last_confirm_us != 0 &&
+        (payload_state == PayloadMassState::VALID || payload_state == PayloadMassState::HOLD) &&
+        isfinite(payload_mass_kg) && payload_mass_kg >= 0.0f) {
+        mass = static_cast<double>(payload_mass_kg);
     }
 
     logger->Write("OBM3", "TimeUS,M1,M2,M3,M4,Volt,Mass",
@@ -1054,43 +1143,10 @@ void AP_Observer::Write_Observer_ESC_Log()
     }
     observer_esc_log_last_ms = now_ms;
 
-    const float invalid_rpm = AP_Logger::quiet_nanf();
-    float rpm[4] = {invalid_rpm, invalid_rpm, invalid_rpm, invalid_rpm};
-    uint8_t valid[4] = {};
-    bool estimate_valid = true;
-    uint32_t motor_channel_mask = 0;
+    float rpm[4];
+    uint8_t valid[4];
     double rpm_squared_sum = 0.0;
-
-    for (uint8_t i = 0; i < 4; i++) {
-        const auto function = static_cast<SRV_Channel::Function>(SRV_Channel::k_motor1 + i);
-        const uint32_t channel_mask = SRV_Channels::get_output_channel_mask(function);
-        uint8_t channel = 0;
-        const bool have_channel = SRV_Channels::find_channel(function, channel);
-        const bool unique_channel =
-            have_channel &&
-            channel_mask != 0 &&
-            (channel_mask & (channel_mask - 1U)) == 0U &&
-            (motor_channel_mask & channel_mask) == 0U &&
-            (1U << channel) == channel_mask;
-        if (!unique_channel) {
-            estimate_valid = false;
-        } else {
-            motor_channel_mask |= channel_mask;
-        }
-        if (!have_channel) {
-            continue;
-        }
-        if (!AP::esc_telem().get_rpm(channel, rpm[i])) {
-            estimate_valid = false;
-            continue;
-        }
-        valid[i] = 1;
-        if (!isfinite(rpm[i]) || rpm[i] < 0.0f) {
-            estimate_valid = false;
-            continue;
-        }
-        rpm_squared_sum += static_cast<double>(rpm[i]) * static_cast<double>(rpm[i]);
-    }
+    bool estimate_valid = get_payload_esc_rpm_samples(rpm, valid, rpm_squared_sum);
 
     float thrust_total = AP_Logger::quiet_nanf();
     const float coefficient = _esc_thrust_coefficient.get();

@@ -124,6 +124,7 @@ private:
     AP_Int8  _ekf_w_freeze;       // 1=freeze omega at initial value, 0=normal EKF update
     AP_Float _esc_thrust_coefficient; // N per (RPM^2)
     AP_Int8  _mass_enable;
+    AP_Float _platform_mass;       // platform mass [kg]
     // -------------------------------------------------------------
 
     // #ifdef AP_OBSERVER_REPLAY_TEST
@@ -215,7 +216,7 @@ private:
     Quaternion calculate_correction_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const;
     Vector3f calculate_correction_euler_from_force(const Vector3f& harmonic_force, float mass_gain_scale) const;
 
-    // M3 raw per-update payload-mass log (logger-only)
+    // Legacy M3 raw-input log (logger-only) and payload-mass state log
     void Write_Payload_Mass_Log();
     void Write_Observer_ESC_Log();
 
@@ -239,21 +240,23 @@ private:
         VERTICAL_MOTION = 9,
         ROTATION = 10,
         INPUT_VARIANCE = 11,
+        THRUST_COEFFICIENT_INVALID = 12,
+        PLATFORM_MASS_INVALID = 13,
+        MASS_INVALID = 14,
     };
     // Codes 3, 4, 8, 9, 10 and 11 remain reserved so existing OBMA reason
-    // numbering stays compatible.  Threshold-free M3 no longer emits them.
+    // numbering stays compatible.
 
     struct PayloadMassSample {
         uint32_t time_ms;
-        float z_v;
+        float rpm_squared_sum;
     };
 
     static constexpr uint8_t PAYLOAD_WINDOW_SAMPLES = 100;
     static constexpr uint32_t PAYLOAD_SAMPLE_PERIOD_MS = 100;
     static constexpr uint32_t PAYLOAD_MAX_SAMPLE_GAP_MS = 250;
-    static constexpr uint32_t PAYLOAD_MAX_INPUT_AGE_MS = 250;
     static constexpr uint32_t PAYLOAD_UPDATE_PERIOD_MS = 1000;
-    // Retained only for the diagnostic StdDev field; variance does not gate M3.
+    // Retained only for the diagnostic StdDev field; variance does not gate estimation.
     static constexpr uint8_t PAYLOAD_STDDEV_SAMPLES = 40;
 
     PayloadMassState payload_state = PayloadMassState::UNINITIALIZED;
@@ -266,20 +269,23 @@ private:
     uint32_t payload_last_commit_ms = 0;
     uint64_t payload_last_confirm_us = 0;
     float payload_mass_kg = 0.0f;
-    float payload_mean_z_v = 0.0f;
-    float payload_stddev_v = 0.0f;
+    float payload_mean_rpm_squared = 0.0f;
+    float payload_stddev_rpm_squared = 0.0f;
     uint32_t observer_esc_log_last_ms = 0;
 
     void update_payload_mass_estimator(bool armed, bool landed, uint32_t now_ms);
     void reset_payload_mass_estimator(PayloadStopReason reason);
     void interrupt_payload_mass_estimator(PayloadStopReason reason);
     void clear_payload_samples();
-    void append_payload_sample(uint32_t now_ms, float z_v);
+    void append_payload_sample(uint32_t now_ms, float rpm_squared_sum);
     void calculate_payload_window_statistics();
-    void confirm_payload_mass(uint32_t now_ms);
+    bool confirm_payload_mass(uint32_t now_ms);
     void Write_Automatic_Payload_Mass_Log(uint32_t now_ms);
+    bool get_payload_esc_rpm_samples(float rpm[4], uint8_t valid[4],
+                                     double &rpm_squared_sum) const;
     bool get_payload_motor_outputs(uint16_t pwm[4]) const;
     bool get_payload_battery_voltage(float &voltage, uint32_t now_ms, uint32_t max_age_ms) const;
+    float get_platform_mass_kg() const;
 
     // 揺れ制御のゲイン
     // ローパスフィルタのカットオフ周波数 [Hz]（パラメータ化）
@@ -290,9 +296,10 @@ private:
     static constexpr uint32_t TIMEOUT_MS            = 500;
 
     static constexpr float    g                     = 9.7985f;
+    static constexpr float    MASS_GRAVITY          = 9.80665f;
     static constexpr float    THRUST_SCALE          = 6.3157f;
     static constexpr float    THRUST_OFFSET         = -0.9995f;
-    static constexpr float    UAV_mass              = 1.658f;
+    static constexpr float    DEFAULT_PLATFORM_MASS_KG = 1.658f;
     // Effective gain = OBS_CORR_GAIN * PAYLOAD_REF_MASS_KG / mhat, capped at
     // twice base gain below PAYLOAD_MIN_MASS_KG.
     static constexpr float    PAYLOAD_REF_MASS_KG   = 0.300f;
