@@ -10288,6 +10288,98 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.progress("PASS: ALL OBSERVER PARAMETER TESTS PASSED")
 
+    def TestObserverParameterPersistence(self):
+        '''Test AP_Observer defaults, reboot persistence, and saved EKF initialization'''
+        self.context_push()
+        try:
+            expected_defaults = {
+                'OBS_CORR_GAIN': 0.0,
+                'OBS_W_FREEZE': 0,
+                'OBS_EKF_W_INIT': 3.7699,
+                'OBS_FADE_TH': 1.0,
+                'OBS_ESC_THR_K': 0.0,
+                'OBS_MASS_EN': 1,
+                'OBS_EKF_Q_D': 9.5367432e-12,
+                'OBS_EKF_Q_DD': 2.3841858e-11,
+                'OBS_EKF_Q_C': 4.7683716e-13,
+                'OBS_EKF_Q_W': 0.0005,
+            }
+            defaults = self.get_parameters(expected_defaults.keys())
+            for param_name, expected in expected_defaults.items():
+                actual = defaults[param_name]
+                if not math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-14):
+                    raise NotAchievedException(
+                        f"{param_name} fresh default mismatch: "
+                        f"expected {expected}, got {actual}"
+                    )
+            self.progress("PASS: AP_Observer fresh defaults match")
+
+            saved_values = {
+                'LOG_DISARMED': 1,
+                'OBS_CORR_GAIN': 0.23,
+                'OBS_W_FREEZE': 1,
+                'OBS_EKF_W_INIT': 5.0,
+                'OBS_FADE_TH': 3.25,
+                'OBS_ESC_THR_K': 1.25,
+                'OBS_MASS_EN': 0,
+                'OBS_EKF_Q_D': 1.0e-6,
+                'OBS_EKF_Q_DD': 2.0e-6,
+                'OBS_EKF_Q_C': 3.0e-6,
+                'OBS_EKF_Q_W': 0.002,
+            }
+            self.set_parameters(saved_values)
+            self.delay_sim_time(0.5, reason="commit Observer parameters to storage")
+
+            for reboot_index in range(1, 3):
+                self.reboot_sitl()
+                persisted = self.get_parameters(saved_values.keys())
+                for param_name, expected in saved_values.items():
+                    actual = persisted[param_name]
+                    if not math.isclose(
+                            actual, expected, rel_tol=1e-5, abs_tol=1e-14):
+                        raise NotAchievedException(
+                            f"{param_name} changed after reboot {reboot_index}: "
+                            f"expected {expected}, got {actual}"
+                        )
+                self.progress(
+                    f"PASS: AP_Observer values survived reboot {reboot_index}"
+                )
+
+            self.delay_sim_time(2, reason="collect startup OBSV EKF state")
+            mlog = self.dfreader_for_current_onboard_log()
+            expected_frequency = saved_values['OBS_EKF_W_INIT'] / (
+                2.0 * math.pi
+            )
+            checked_rows = 0
+            while True:
+                row = mlog.recv_match(type='OBSV', blocking=False)
+                if row is None:
+                    break
+                if not (
+                        math.isclose(
+                            row.FX, expected_frequency,
+                            rel_tol=1e-4, abs_tol=1e-5) and
+                        math.isclose(
+                            row.FY, expected_frequency,
+                            rel_tol=1e-4, abs_tol=1e-5)):
+                    raise NotAchievedException(
+                        "Saved OBS_EKF_W_INIT was not used at EKF init: "
+                        f"expected {expected_frequency}Hz, "
+                        f"got FX={row.FX}Hz FY={row.FY}Hz"
+                    )
+                checked_rows += 1
+            if checked_rows < 10:
+                raise NotAchievedException(
+                    f"Too few startup OBSV rows: {checked_rows}"
+                )
+
+            self.progress(
+                f"PASS: EKF initialized at saved frequency "
+                f"{expected_frequency:.3f}Hz ({checked_rows} OBSV rows)"
+            )
+        finally:
+            self.context_pop()
+
     def TestObserverLogging(self):
         '''Test AP_Observer OBSV log messages during flight'''
         self.context_push()
@@ -20974,6 +21066,7 @@ class AutoTestCopterTestsObserver(AutoTestCopter):
     def tests(self):
         return [
             self.TestObserverParameters,
+            self.TestObserverParameterPersistence,
             self.TestObserverLogging,
             self.TestObserverEscTelemetry,
             self.TestObserverPayloadMassHover,
@@ -20989,6 +21082,7 @@ class AutoTestCopterTestsMedium(AutoTestCopter):
         return [
             # Observer tests
             self.TestObserverParameters,
+            self.TestObserverParameterPersistence,
             self.TestObserverLogging,
             self.TestObserverEKFOperation,
             # Core functionality tests
